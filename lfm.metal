@@ -40,7 +40,6 @@ enum : int {
   ST_ANCHOR = 0, ST_PREV = 1, ST_KEPT = 2, ST_MOVED = 4, ST_DONE = 6, ST_STOP = 7, ST_CYCLES = 8, ST_ACCEPTED = 9,
   ST_OFFCHAIN = 10, ST_LIMIT = 11, ST_EOS = 12, ST_PATH = 16, ST_HIST = 40,
   ST_TEMP = 56, ST_TOPK = 57, ST_SEED = 58,  // sampling: temperature (float bits; 0: greedy), top-k (<= SMP_K), seed
-  ST_TOPP = 59, ST_MINP = 60,                // top-p, min-p (float bits)
   ST_PEN = 61, ST_PEN_N = 62,                // repetition penalty (float bits; 0: none) over the last ST_PEN_N tokens (<= 256)
 };
 constant constexpr uint VMAX = 32;  // largest verify; tree rows tr: parent [0, VMAX), depth [VMAX, 2 VMAX), ancestor mask [2 VMAX, 3 VMAX)
@@ -1389,7 +1388,7 @@ kernel void df2_select(device const half* P [[buffer(0)]], device const half* S 
 //   is 7 to 10 logits, and at top-k 50 that reaches the bulk of the vocabulary: 10k to 50k rows a row to rescore)
 //   topk_list       the list's top SMP_K with the repetition penalty (as llama.cpp's; a verify row's history: its
 //                   tree or chain ancestors, then the tokens before the anchor), sorted
-//   sample_rows     as llama.cpp: top-k, top-p and min-p on the probabilities at temperature 1, then softmax(z / T)
+//   sample_rows     as llama.cpp: top-k on the probabilities at temperature 1, then softmax(z / T)
 //                   over what is left -> dp / dt [row][SMP_K]. Not a verify: a draw from it to out[0]
 // spec_accept then takes the drafts with the target's distribution (spec_sample).
 constexpr constant uint SMP_K = 64;  // the largest top-k
@@ -1519,8 +1518,7 @@ kernel void head_seed_k(device const float4* lo [[buffer(0)]], device const half
   // Rows more than DELTA T below the top weigh at most e^-DELTA each against it: leaving them out moves the sampled
   // distribution by at most SMP_K e^-DELTA (1.3e-7) in total variation. Top-p ranks at temperature 1 (sample_rows):
   // then the margin is taken at T >= 1. T 0 (greedy with a penalty): only the exact maximum matters.
-  const float temp = as_type<float>(st[ST_TEMP]), top_p = as_type<float>(st[ST_TOPP]);
-  const float Tc = top_p < 1 ? max(temp, 1.0f) : temp;
+  const float Tc = as_type<float>(st[ST_TEMP]);
   L = max(L, top - DELTA * Tc);
   hb[row] = float2(L, lo[0].w);
 }
@@ -1689,8 +1687,7 @@ kernel void head_full_k(device const float* lg [[buffer(0)]], device float2* can
     if (tot >= want) T = c;
   }
   for (uint q = 0; q < 32; ++q) top = max(top, red[q]);
-  const float temp = as_type<float>(st[ST_TEMP]), top_p = as_type<float>(st[ST_TOPP]);
-  const float Tc = top_p < 1 ? max(temp, 1.0f) : temp;
+  const float Tc = as_type<float>(st[ST_TEMP]);
   const float L = max(funkey(T), (pen != 0 ? min(top, penalized(top, pen)) : top) - DELTA * Tc);
   if (t == 0) atomic_store_explicit(&count, 0, memory_order_relaxed);
   threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -1761,24 +1758,14 @@ kernel void sample_rows(device const float2* part [[buffer(0)]], device float* d
     threadgroup_barrier(mem_flags::mem_threadgroup);
   }
   if (t != 0) return;
-  const float T = as_type<float>(st[ST_TEMP]), top_p = as_type<float>(st[ST_TOPP]), min_p = as_type<float>(st[ST_MINP]);
+  const float T = as_type<float>(st[ST_TEMP]);
   const float z0 = sv[0];
   // Tokens more than DELTA T below the top are left out here, whatever list they came in (the screen's lists hold
   // some of them, the full head's none: head_seed_k, head_full_k), so a row's distribution does not depend on the
   // head that made its list; they weigh e^-DELTA each against the top (head_seed_k's note).
   uint kk = k;
-  for (const float cut = z0 - DELTA * (top_p < 1 ? max(T, 1.0f) : T); kk > 1 && !(sv[kk - 1] >= cut);) --kk;
-  float s1 = 0;
-  for (uint i = 0; i < kk; ++i) s1 += exp(sv[i] - z0);
-  uint keep = kk;
-  if (top_p < 1) {
-    float cum = 0;
-    for (uint i = 0; i < kk; ++i)
-      if ((cum += exp(sv[i] - z0) / s1) >= top_p) { keep = i + 1; break; }
-  }
-  if (min_p > 0)
-    for (uint i = 1; i < keep; ++i)
-      if (exp(sv[i] - z0) < min_p) { keep = i; break; }
+  for (const float cut = z0 - DELTA * T; kk > 1 && !(sv[kk - 1] >= cut);) --kk;
+  const uint keep = kk;
   float w[SMP_K], sum = 0;
   for (uint i = 0; i < keep; ++i) sum += w[i] = T > 0 ? exp((sv[i] - z0) / T) : float(i == 0);
   for (uint i = 0; i < SMP_K; ++i) {

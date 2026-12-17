@@ -2,3 +2,4 @@ lfm
 models/
 .venv/
 __pycache__/
+uv.lock

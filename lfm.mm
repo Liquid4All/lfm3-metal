@@ -2,8 +2,8 @@
 // decoding. Pictures go through the vision tower (vision.h), the conversation through the language model.
 //
 //   lfm MODEL.bin --tokens 1,2,3 [-n 128] [--eos ID] [--ctx 4096] [--warmup]   (greedy decoding)
-//   lfm MODEL.bin ... --draft DRAFT.bin --tree [--nodes N]                     (speculative: a draft tree of N nodes)
-//   lfm MODEL.bin ... --temp T [--top-k K --top-p P --min-p P --seed S --repeat-penalty R --repeat-last-n N]  (sampling)
+//   lfm MODEL.bin ... --draft DRAFT.bin --tree                                 (speculative: a draft tree of 15 nodes)
+//   lfm MODEL.bin ... --temp T [--top-k K --seed S --repeat-penalty R]         (sampling)
 //   lfm MODEL.bin --vision VISION.bin --image FILE,W,H,HB,WB --tokens ...      (a picture: raw uint8 RGB, W x H; the
 //     processor's grid HB x WB; it takes the prompt's next (HB / 32) (WB / 32) <|image|> rows)
 //
@@ -58,7 +58,7 @@ struct Dims {  // lfm.metal
 constexpr int VMAX = 32;  // lfm.metal: largest verify, tree-row stride
 enum { ST_ANCHOR = 0, ST_PREV = 1, ST_KEPT = 2, ST_MOVED = 4, ST_DONE = 6, ST_STOP = 7, ST_CYCLES = 8, ST_ACCEPTED = 9,
        ST_OFFCHAIN = 10, ST_LIMIT = 11, ST_EOS = 12, ST_PATH = 16, ST_HIST = 40,
-       ST_TEMP = 56, ST_TOPK = 57, ST_SEED = 58, ST_TOPP = 59, ST_MINP = 60, ST_PEN = 61, ST_PEN_N = 62 };  // sampling (lfm.metal)
+       ST_TEMP = 56, ST_TOPK = 57, ST_SEED = 58, ST_PEN = 61, ST_PEN_N = 62 };  // sampling (lfm.metal)
 enum { TR_DEPTH = VMAX, TR_ANC = 2 * VMAX };
 
 // ------------------------------------------------------------------ model file
@@ -198,7 +198,7 @@ struct Engine {
   // Draft tree: the verify rows are the `nodes` likeliest nodes of a best-first tree (df2_select),
   // their parent / depth / ancestors in tr (without a drafter: a chain).
   bool tree = false;
-  int nodes = 0;
+  static constexpr int nodes = 15;  // (measured best on the M5 Max)
   id<MTLBuffer> tr;
   int vrows() const { return nodes + 1; }  // verify rows of a cycle
   bool cyc = false;  // encoding a queued cycle: positions from st
@@ -220,12 +220,11 @@ struct Engine {
   static constexpr int SK = 64;  // the largest top-k (SMP_K in lfm.metal)
   id<MTLBuffer> sdp, sdt, spart, cand, ccnt, lo32;  // each row's distribution (probabilities, tokens); the chunks' top-k
   int head_pos0 = 0;  // the forward's pos0 (a verify's sampling head: the penalty's history)
-  float s_temp = 0, s_top_p = 1, s_min_p = 0, s_pen = 1;
-  int s_top_k = 50, s_pen_n = 64;
+  float s_temp = 0, s_pen = 1;
+  int s_top_k = 50;
   unsigned s_seed = 0;
-  void set_sampling(float T, int top_k, unsigned seed, float top_p, float min_p, float pen = 1, int pen_n = 64) {
-    s_temp = T > 0 ? T : 0, s_top_k = std::clamp(top_k, 1, int(SK)), s_seed = seed, s_top_p = top_p, s_min_p = min_p;
-    s_pen = pen > 0 ? pen : 1, s_pen_n = std::clamp(pen_n, 1, 256);
+  void set_sampling(float T, int top_k, unsigned seed, float pen) {
+    s_temp = T > 0 ? T : 0, s_top_k = std::clamp(top_k, 1, int(SK)), s_seed = seed, s_pen = pen > 0 ? pen : 1;
     sampling = s_temp > 0 || s_pen != 1;
     write_sampling();
   }
@@ -233,7 +232,7 @@ struct Engine {
     int* sw = (int*)st.contents;
     const float pen = s_pen != 1 ? s_pen : 0;
     memcpy(&sw[ST_TEMP], &s_temp, 4), sw[ST_TOPK] = s_top_k, sw[ST_SEED] = int(s_seed);
-    memcpy(&sw[ST_TOPP], &s_top_p, 4), memcpy(&sw[ST_MINP], &s_min_p, 4), memcpy(&sw[ST_PEN], &pen, 4), sw[ST_PEN_N] = s_pen_n;
+    memcpy(&sw[ST_PEN], &pen, 4), sw[ST_PEN_N] = 64;  // the penalty looks at the last 64 tokens
   }
   int c_max = 0;     // the largest anchor position a queued cycle can have (grids that depend on it)
 
@@ -897,13 +896,13 @@ static void report(int P, double prefill_s, int done, double decode_s) {  // the
 
 int main(int argc, char** argv) {
   @autoreleasepool {
-    if (argc < 3) die("usage: lfm MODEL.bin --tokens 1,2,3 [-n N] [--eos ID] [--ctx N] [--warmup] [--draft D --tree [--nodes N]] "
-                      "[--vision V --image FILE,W,H,HB,WB] [--temp T --top-k K --top-p P --min-p P --seed S --repeat-penalty R --repeat-last-n N]");
+    if (argc < 3) die("usage: lfm MODEL.bin --tokens 1,2,3 [-n N] [--eos ID] [--ctx N] [--warmup] [--draft D --tree] "
+                      "[--vision V --image FILE,W,H,HB,WB] [--temp T --top-k K --seed S --repeat-penalty R]");
     std::vector<int> prompt;
-    int n = 128, ctx = 4096, eos = -1, nodes = 15;
+    int n = 128, ctx = 4096, eos = -1;
     bool use_tree = false, warmup = false;
-    float temp = 0, top_p = 1, min_p = 0, rep_pen = 1;  // sampling (--temp T), the repetition penalty
-    int top_k = 50, rep_n = 64;
+    float temp = 0, rep_pen = 1;  // sampling (--temp T), the repetition penalty
+    int top_k = 50;
     unsigned seed = 0;
     const char *draft = nullptr, *vision_path = nullptr;
     std::vector<std::string> image_args;
@@ -921,13 +920,9 @@ int main(int argc, char** argv) {
       else if (s == "--warmup") warmup = true;
       else if (s == "--temp" && a + 1 < argc) temp = std::stof(argv[++a]);
       else if (s == "--top-k" && a + 1 < argc) top_k = std::stoi(argv[++a]);
-      else if (s == "--top-p" && a + 1 < argc) top_p = std::stof(argv[++a]);
-      else if (s == "--min-p" && a + 1 < argc) min_p = std::stof(argv[++a]);
       else if (s == "--seed" && a + 1 < argc) seed = unsigned(std::stoul(argv[++a]));
       else if (s == "--repeat-penalty" && a + 1 < argc) rep_pen = std::stof(argv[++a]);
-      else if (s == "--repeat-last-n" && a + 1 < argc) rep_n = std::stoi(argv[++a]);
       else if (s == "--tree") use_tree = true;
-      else if (s == "--nodes" && a + 1 < argc) nodes = std::stoi(argv[++a]);
       else die("unknown argument " + s);
     }
     if (prompt.empty()) die("no prompt");
@@ -935,12 +930,9 @@ int main(int argc, char** argv) {
     ctx = std::max(ctx, P + n + 64);
     Engine eng(argv[1], ctx, std::max(P, 64), draft);
     if (use_tree != eng.spec) die("a drafter runs with --tree, and --tree needs --draft");
-    eng.tree = use_tree, eng.nodes = nodes;
-    if (eng.tree && (eng.nodes < 1 || eng.nodes > VMAX - 1)) die("--nodes N: 1 .. " + std::to_string(VMAX - 1));
-    if (temp < 0 || top_k < 1 || top_k > Engine::SK || !(top_p > 0 && top_p <= 1) || !(min_p >= 0 && min_p < 1) || rep_pen <= 0 || rep_n < 1 || rep_n > 256)
-      die("--temp T >= 0, --top-k 1 .. 64, --top-p 0 < P <= 1, --min-p 0 <= P < 1, --repeat-penalty P > 0, --repeat-last-n 1 .. 256");
-    if ((temp > 0 || rep_pen != 1) && eng.spec && eng.vrows() > 16) die("sampling: a tree of at most 15 nodes");
-    eng.set_sampling(temp, top_k, seed, top_p, min_p, rep_pen, rep_n);
+    eng.tree = use_tree;
+    if (temp < 0 || top_k < 1 || top_k > Engine::SK || rep_pen <= 0) die("--temp T >= 0, --top-k 1 .. 64, --repeat-penalty P > 0");
+    eng.set_sampling(temp, top_k, seed, rep_pen);
     // Pictures (vision.h): the vision tower on the engine's queue; the pictures in prompt order, each taking the
     // next (hb / 32) (wb / 32) <|image|> rows of the prompt, whose embeddings are its features
     std::unique_ptr<vis::Vision> vision;

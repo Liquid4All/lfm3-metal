@@ -1,10 +1,10 @@
 """chat.py: a terminal chat with LFM3 and its DFlash2 drafter, with the speed of every turn.
 
-  python chat.py             # LFM3-1.7B
-  python chat.py --vision    # LFM3-VL-2B: /image PATH attaches a picture to the next message
-  python chat.py --plain     # no drafter
-  python chat.py --greedy    # greedy decoding (default: the model card's sampling)
-  python chat.py --ctx 32768 --no-think --seed 1
+  uv run chat.py             # LFM3-1.7B
+  uv run chat.py --vision    # LFM3-VL-2B: /image PATH attaches a picture to the next message
+  uv run chat.py --plain     # no drafter
+  uv run chat.py --greedy    # greedy decoding (default: the model card's sampling)
+  uv run chat.py --ctx 32768 --no-think --seed 1
 
 The first run downloads the GGUF files and prepares the engine's files (lfm.py). Commands: /image PATH,
 /reset, /think, /greedy, /plain, /tree, /quit. A reply runs until the model ends it (or Ctrl-C).
