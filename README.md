@@ -24,7 +24,7 @@ prepares the engine's files in `models/`, which takes about a minute. The models
 [DFlash2 drafter](https://huggingface.co/LiquidAI/LFM3-1.7B-DFlash2-GGUF), and
 [LFM3-VL-2B](https://huggingface.co/LiquidAI/LFM3-VL-2B-GGUF) with
 [its drafter](https://huggingface.co/LiquidAI/LFM3-VL-2B-DFlash2-GGUF). `--plain` runs without the drafter,
-`--greedy` with greedy decoding; `uv run chat.py --help` lists the rest. The Python packages are listed in
+`--greedy` with greedy decoding, `--nodes N` sets the size of the draft tree (15 by default); `uv run chat.py --help` lists the rest. The Python packages are listed in
 `pyproject.toml`; uv installs them on the first run.
 
 `token_freq_mix.npy` holds token frequencies: the drafter proposes only the most frequent 48k (text) or 96k

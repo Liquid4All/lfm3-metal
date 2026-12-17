@@ -4,6 +4,7 @@
   uv run chat.py --vision    # LFM3-VL-2B: /image PATH attaches a picture to the next message
   uv run chat.py --plain     # no drafter
   uv run chat.py --greedy    # greedy decoding (default: the model card's sampling)
+  uv run chat.py --nodes 8   # the draft tree's size (default 15; up to 15 with sampling, 31 with --greedy)
   uv run chat.py --ctx 32768 --no-think --seed 1
 
 The first run downloads the GGUF files and prepares the engine's files (lfm.py). Commands: /image PATH,
@@ -56,7 +57,9 @@ def main():
         return print(__doc__.strip())
     opt = lambda name, default: args[args.index(name) + 1] if name in args else default  # noqa: E731
     vision, plain, greedy, thinking = "--vision" in args, "--plain" in args, "--greedy" in args, "--no-think" not in args
-    ctx, seed = int(opt("--ctx", 16384)), opt("--seed", None)
+    ctx, seed, nodes = int(opt("--ctx", 16384)), opt("--seed", None), int(opt("--nodes", 15))
+    if not 1 <= nodes <= (31 if greedy else 15):
+        sys.exit("--nodes N: 1 to 15, or up to 31 with --greedy")
     print(LOGO)
     files = lfm.prepare("vision" if vision else "text")
     tok = lfm.tokenizer(files["dir"])
@@ -79,7 +82,10 @@ def main():
         elif user == "/think":
             thinking = not thinking
         elif user == "/greedy":
-            greedy = not greedy
+            if greedy and nodes > 15:
+                print(f"{CYAN}sampling takes a tree of at most 15 nodes; this one has {nodes}{RESET}")
+            else:
+                greedy = not greedy
         elif user in ("/plain", "/tree"):
             plain = user == "/plain"
         elif user.startswith("/image ") and vision:
@@ -106,7 +112,7 @@ def main():
         if specs:
             cmd += ["--vision", files["tower"]] + sum((["--image", sp.replace(" ", ",")] for sp in specs), [])
         if not plain:
-            cmd += ["--draft", files["draft"], "--tree"]
+            cmd += ["--draft", files["draft"], "--tree", "--nodes", str(nodes)]
         if not greedy:
             cmd += lfm.SAMPLING + ["--seed", str(seed if seed is not None else random.getrandbits(31))]
         p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)

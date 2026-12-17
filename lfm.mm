@@ -2,7 +2,7 @@
 // decoding. Pictures go through the vision tower (vision.h), the conversation through the language model.
 //
 //   lfm MODEL.bin --tokens 1,2,3 [-n 128] [--eos ID] [--ctx 4096] [--warmup]   (greedy decoding)
-//   lfm MODEL.bin ... --draft DRAFT.bin --tree                                 (speculative: a draft tree of 15 nodes)
+//   lfm MODEL.bin ... --draft DRAFT.bin --tree [--nodes N]                     (speculative: a draft tree of N nodes, 15)
 //   lfm MODEL.bin ... --temp T [--top-k K --seed S --repeat-penalty R]         (sampling)
 //   lfm MODEL.bin --vision VISION.bin --image FILE,W,H,HB,WB --tokens ...      (a picture: raw uint8 RGB, W x H; the
 //     processor's grid HB x WB; it takes the prompt's next (HB / 32) (WB / 32) <|image|> rows)
@@ -198,7 +198,7 @@ struct Engine {
   // Draft tree: the verify rows are the `nodes` likeliest nodes of a best-first tree (df2_select),
   // their parent / depth / ancestors in tr (without a drafter: a chain).
   bool tree = false;
-  static constexpr int nodes = 15;  // (measured best on the M5 Max)
+  int nodes = 15;  // (--nodes; 15 measured best on the M5 Max)
   id<MTLBuffer> tr;
   int vrows() const { return nodes + 1; }  // verify rows of a cycle
   bool cyc = false;  // encoding a queued cycle: positions from st
@@ -896,10 +896,10 @@ static void report(int P, double prefill_s, int done, double decode_s) {  // the
 
 int main(int argc, char** argv) {
   @autoreleasepool {
-    if (argc < 3) die("usage: lfm MODEL.bin --tokens 1,2,3 [-n N] [--eos ID] [--ctx N] [--warmup] [--draft D --tree] "
+    if (argc < 3) die("usage: lfm MODEL.bin --tokens 1,2,3 [-n N] [--eos ID] [--ctx N] [--warmup] [--draft D --tree [--nodes N]] "
                       "[--vision V --image FILE,W,H,HB,WB] [--temp T --top-k K --seed S --repeat-penalty R]");
     std::vector<int> prompt;
-    int n = 128, ctx = 4096, eos = -1;
+    int n = 128, ctx = 4096, eos = -1, nodes = 15;
     bool use_tree = false, warmup = false;
     float temp = 0, rep_pen = 1;  // sampling (--temp T), the repetition penalty
     int top_k = 50;
@@ -923,6 +923,7 @@ int main(int argc, char** argv) {
       else if (s == "--seed" && a + 1 < argc) seed = unsigned(std::stoul(argv[++a]));
       else if (s == "--repeat-penalty" && a + 1 < argc) rep_pen = std::stof(argv[++a]);
       else if (s == "--tree") use_tree = true;
+      else if (s == "--nodes" && a + 1 < argc) nodes = std::stoi(argv[++a]);
       else die("unknown argument " + s);
     }
     if (prompt.empty()) die("no prompt");
@@ -930,7 +931,9 @@ int main(int argc, char** argv) {
     ctx = std::max(ctx, P + n + 64);
     Engine eng(argv[1], ctx, std::max(P, 64), draft);
     if (use_tree != eng.spec) die("a drafter runs with --tree, and --tree needs --draft");
-    eng.tree = use_tree;
+    eng.tree = use_tree, eng.nodes = nodes;
+    if (nodes < 1 || nodes > VMAX - 1) die("--nodes N: 1 .. " + std::to_string(VMAX - 1));
+    if ((temp > 0 || rep_pen != 1) && nodes > 15) die("sampling: a tree of at most 15 nodes (--nodes)");
     if (temp < 0 || top_k < 1 || top_k > Engine::SK || rep_pen <= 0) die("--temp T >= 0, --top-k 1 .. 64, --repeat-penalty P > 0");
     eng.set_sampling(temp, top_k, seed, rep_pen);
     // Pictures (vision.h): the vision tower on the engine's queue; the pictures in prompt order, each taking the
