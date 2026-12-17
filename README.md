@@ -5,9 +5,6 @@
 A terminal chat for LFM3-1.7B and LFM3-VL-2B on Apple silicon, with DFlash2 speculative decoding. One Metal
 engine written for batch size 1, the published GGUF files as weights.
 
-Measured on a MacBook Pro M5 Max with the model cards' recommended sampling: about 1,200 tokens per second for
-LFM3-1.7B and 1,090 for LFM3-VL-2B, against 344 and 389 without a drafter.
-
 ## Run
 
 Needs an M5-family Mac (Metal 4), Xcode's command line tools and [uv](https://docs.astral.sh/uv/).
