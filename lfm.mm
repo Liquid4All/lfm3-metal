@@ -254,6 +254,8 @@ struct Engine {
   Engine(const char* path, int ctx, int mmax, const char* draft = nullptr) {
     dev = MTLCreateSystemDefaultDevice();
     q = [dev newCommandQueue];
+    if (![dev supportsFamily:MTLGPUFamilyApple10])  // (the M5 family's GPU: the tensor units the matrix kernels use)
+      fprintf(stderr, "lfm: written for the M5 family's GPU; %s is older and untested\n", dev.name.UTF8String);
     char exe[4096];
     uint32_t n = sizeof(exe);
     _NSGetExecutablePath(exe, &n);
