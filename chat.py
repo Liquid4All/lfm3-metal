@@ -20,6 +20,18 @@ import tempfile
 import lfm
 
 DIM, CYAN, BOLD, RESET = "\033[2m", "\033[36m", "\033[1m", "\033[0m"
+LOGO = """
+      █▄
+     ███▄         ▄        ▄                    ▄▄        ▄▄
+   ▄█▄▀██▄       ███      ▀█▀                   ██        ██
+  ▄███ ▀███      ███      ▄▄▄  ▄▄▄▄▄▄▄ ▄▄    ▄▄ ▄▄   ▄▄▄▄▄██
+ ▄██▀   ▀███     ███      ███ ██▀▀▀▀██ ██    ██ ██ ▄██▀▀▀███
+████     ███▀    ███      █████▀    ██ ██    ██ ██ ██     ██
+ ███▄   ▄▄▄█     ███      █████▄    ██ ██    ██ ██ ██     ██
+  ▀██▀▄████      ███▄▄▄▄▄▄███ ██▄▄▄███ ▀██▄▄███ ██ ▀██▄▄▄███
+     ▀▀▀▀▀       ▀▀▀▀▀▀▀▀  ▀    ▀▀▀ ██   ▀▀▀ ▀▀ ▀▀   ▀▀▀▀ ▀▀
+                                    ██
+"""
 
 
 def stats(err):
@@ -42,6 +54,7 @@ def main():
     opt = lambda name, default: args[args.index(name) + 1] if name in args else default  # noqa: E731
     vision, plain, greedy, thinking = "--vision" in args, "--plain" in args, "--greedy" in args, "--no-think" not in args
     ctx, seed = int(opt("--ctx", 16384)), opt("--seed", None)
+    print(LOGO)
     files = lfm.prepare("vision" if vision else "text")
     tok = lfm.tokenizer(files["dir"])
     template = lfm.vl_template(files["dir"]) if vision else None

@@ -1,9 +1,8 @@
 // vision.h: LFM3-VL's pictures in the lfm engine. A picture's pixels (uint8 RGB, as decoded) go through the
 // processor's resize to its grid (antialiased bicubic in fixed point, torch's uint8 path: bit-exact), the patches,
 // the vision tower and the projector, on the GPU; the features (fp16 [rows][H]) take the place of the prompt's
-// <|image|> rows (lfm.mm's embed_rows). Lifted from apple-m5-max/d1 (d1.mm's Engine::pictures / vision and its
-// per-request setup, d1.metal as vision.metal), where these kernels were checked against an fp32 reference; the
-// vision model file is `lfm.py convert-vision` (d1's layouts: fused qkv and w13, the 3 x 3 convs as [C][9]).
+// <|image|> rows (lfm.mm's embed_rows). The vision model file comes from lfm.py (fused qkv and w13, the 3 x 3
+// convs as [C][9]).
 #pragma once
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
@@ -62,7 +61,7 @@ inline double np_sum(const double* a, size_t n) {
   return np_sum(a, n2) + np_sum(a + n2, n - n2);
 }
 
-// One resize pass's taps (d1read._taps, then d1.py RawPic): antialiased bicubic (a = -0.5, support 2 x the downscale),
+// One resize pass's taps : antialiased bicubic (a = -0.5, support 2 x the downscale),
 // each row normalized, in fixed point at the precision the largest tap allows under 2^15, rounded half away from zero;
 // per output its first input with a nonzero tap (lo) and nt taps from there. n_in == n_out: the identity (x 2^14, shift 14).
 struct Pass { std::vector<int32_t> lo, q; int nt = 1, shift = 14; };
@@ -126,22 +125,8 @@ inline Pass taps(int n_in, int n_out) {
 struct Pic {
   int W = 0, H = 0, hb = 0, wb = 0;
   std::vector<uint8_t> px;  // uint8 [H][W][3]
-  uint64_t hash = 0;        // of the pixels and the grid (the prefix cache tells pictures apart by it)
   int rows() const { return (hb / 32) * (wb / 32); }
 };
-inline uint64_t hash_pic(const Pic& p) {
-  uint64_t h = 0x9E3779B97F4A7C15ull ^ (uint64_t(p.W) << 48 ^ uint64_t(p.H) << 32 ^ uint64_t(p.hb) << 16 ^ uint64_t(p.wb));
-  const size_t n = p.px.size(), n8 = n / 8;
-  const uint8_t* d = p.px.data();
-  for (size_t i = 0; i < n8; ++i) {
-    uint64_t v;
-    memcpy(&v, d + 8 * i, 8);
-    h = (h ^ v) * 0xff51afd7ed558ccdull;
-    h ^= h >> 32;
-  }
-  for (size_t i = n8 * 8; i < n; ++i) h = (h ^ d[i]) * 0x100000001b3ull;
-  return h ^ (h >> 29);
-}
 // A picture from a file of raw pixels (uint8 [H][W][3], W x H as given); hb x wb: the processor's grid
 inline Pic read_pic(const std::string& path, int W, int H, int hb, int wb) {
   if (W < 1 || H < 1 || W > 65536 || H > 65536) fail("picture: bad size");
@@ -153,7 +138,6 @@ inline Pic read_pic(const std::string& path, int W, int H, int hb, int wb) {
   const size_t got = fread(p.px.data(), 1, p.px.size(), f);
   fclose(f);
   if (got != p.px.size()) fail("picture: " + path + " is not " + std::to_string(W) + " x " + std::to_string(H) + " x 3 bytes");
-  p.hash = hash_pic(p);
   return p;
 }
 
@@ -214,7 +198,7 @@ struct Vision {
     struct stat st;
     fstat(fd, &st);
     char head[16];
-    if (pread(fd, head, 16, 0) != 16 || memcmp(head, "D1M5", 4)) fail(path + ": not a vision model file (lfm.py convert-vision)");
+    if (pread(fd, head, 16, 0) != 16 || memcmp(head, "D1M5", 4)) fail(path + ": not a vision model file (lfm.py)");
     uint64_t jn;
     memcpy(&jn, head + 8, 8);
     std::string js(jn, 0);
@@ -261,7 +245,7 @@ struct Vision {
   void go(MTLSize grid, MTLSize tgs) { [enc dispatchThreadgroups:grid threadsPerThreadgroup:tgs]; }
   Prm prm() const { Prm p{}; p.eps = veps; return p; }
 
-  // Y = X W^T (d1.mm's gemm): 64-row tiles, or 32-row ones when those pad M less
+  // Y = X W^T: 64-row tiles, or 32-row ones when those pad M less
   void gemm(id<MTLBuffer> X, size_t xo, int ldx, size_t w, id<MTLBuffer> Y, size_t yo, int ldy, int M, int N, int K, Epi epi,
             size_t bias = 0, uint32_t row2 = 0) {
     const bool two = epi == E_SWIGLU || epi == E_GATE;
@@ -343,7 +327,7 @@ struct Vision {
     return (cb.GPUEndTime - cb.GPUStartTime) * 1e3;
   }
 
-  // the vision tower and the projector over N patches (d1.mm's Engine::vision, its defaults: gated convs, no K slices)
+  // the vision tower and the projector over N patches
   void tower(int N) {
     Prm p = prm();
     gemm(vpat, 0, 1536, at("v.patch"), vo, 0, VH, N, VH, 1536, E_HALF);

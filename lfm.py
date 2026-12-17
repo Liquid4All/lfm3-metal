@@ -55,11 +55,10 @@ def quantize_sym(w, group=32):
     return pack_codes(q.reshape(N, K)), d
 
 
-def screen_head(embed, group, sym=True):
+def screen_head(embed, group):
     """For an fp16 tied lm_head: an int4 copy for screening ("head") and a bound on each row's
     error ("head.err", fp16, rounded up): |w . x - w4 . x| <= head.err * ||x||_2. The bound is
-    ||w - w4||_2 plus 1e-3 ||w4||_2 for the fp32 rounding of both dot products. sym: symmetric
-    int4 (no biases: 11% fewer bytes per screen, a slightly looser bound)."""
+    ||w - w4||_2 plus 1e-3 ||w4||_2 for the fp32 rounding of both dot products."""
     w = embed.astype(np.float16).astype(np.float32)  # the weights the engine rescores with
     codes, s, *b = quantize_sym(w, group)
     N, K = w.shape
@@ -83,7 +82,7 @@ def read_dflash2_gguf(path):
     """A DFlash2 drafter as llama.cpp's convert_hf_to_gguf.py writes it (architecture dflash, the draft-dflash2 layout),
     back to the checkpoint's config keys, names and layout: (config, name -> float32 array). The BF16 / F16 / F32
     file has the checkpoint's values: the .bin made from it is the one made from the checkpoint. A quantized file
-    gives its dequantized values: from the Q4_0 file, convert --q4 --group 32 --sym keeps the file's int4 matrices
+    gives its dequantized values: from the Q4_0 file, write_model's symmetric int4 keeps the file's int4 matrices
     exactly (our matrices are its rows, reordered: the blocks of 32 are the same)."""
     from gguf import GGMLQuantizationType as T, GGUFReader
     r = GGUFReader(path)
@@ -112,7 +111,7 @@ def read_dflash2_gguf(path):
             x = raw.reshape(-1).view(np.float16).astype(np.float32)
         elif t.tensor_type == T.F32:
             x = raw.reshape(-1).view(np.float32)
-        else:  # a quantized file: its values. Q4_0 comes out of --q4 --group 32 --sym with the file's own codes and
+        else:  # a quantized file: its values. Q4_0 comes out of quantize_sym with the file's own codes and
             from gguf.quants import dequantize  # scales (a block's largest value is its code 0: the scale is found again)
             x = dequantize(raw, t.tensor_type).astype(np.float32)
         dims = [int(d) for d in t.shape]
@@ -143,8 +142,8 @@ def read_dflash2_gguf(path):
 
 
 def load_dflash2_tensors(src):
-    """A DFlash2 drafter (liquid_lfm native names): DFlash layers with a block-local dynamic conv around attention and
-    MLP, and a top-K candidate selector (low-rank predecessor transitions) in place of DSpark's Markov head."""
+    """A DFlash2 drafter: DFlash layers with a block-local dynamic conv around attention and
+    MLP, and a top-K candidate selector (low-rank predecessor transitions)."""
     cfg, w = read_dflash2_gguf(src)
     if cfg.get("rope_is_neox_style") or cfg["head_dim"] != 128 or cfg["conv_kernel_size"] != 2:
         raise SystemExit("this engine is written for DFlash2 drafters with interleaved RoPE, head dim 128 and 2 conv taps")
@@ -152,7 +151,7 @@ def load_dflash2_tensors(src):
     lines = [f"hidden {H}", f"layers {cfg['num_hidden_layers']}", f"heads {cfg['num_attention_heads']}",
              f"kv_heads {cfg['num_key_value_heads']}", f"head_dim {cfg['head_dim']}", f"intermediate {cfg['intermediate_size']}",
              f"vocab {cfg['vocab_size']}", "window 0", f"eps {cfg['norm_eps']}", f"theta {cfg['rope_theta']}",
-             f"layer_types {'f' * cfg['num_hidden_layers']}", f"block {cfg['block_size']}", "mask 124893",  # <|pad|>, as DSpark
+             f"layer_types {'f' * cfg['num_hidden_layers']}", f"block {cfg['block_size']}", "mask 124893",  # <|pad|>
              f"taps {','.join(map(str, cfg['target_layer_ids']))}", "arch dflash2", f"conv_taps {cfg['conv_kernel_size']}",
              f"conv_group {cfg['conv_group_size']}", "conv_layout tile8", f"sel_rank {cfg['selector_rank']}", f"sel_top_k {cfg['selector_top_k']}"]
     cs = "candidate_selector."
@@ -246,10 +245,9 @@ def target_lines(cfg, types, fmt):
     return lines
 
 
-def write_model(dst, lines, tensors, q4, group=64, sym=False):
-    """tensors: float arrays (int4 with q4 if the name is in QUANTIZED, else fp16;
-    sym: symmetric int4) or ready int4 (codes, s, b), or (codes, s) for
-    symmetric int4 (b = -8 s, no biases tensor); int32 arrays as is."""
+def write_model(dst, lines, tensors, q4, group=32):
+    """tensors: float arrays (int4 with q4 if the name is in QUANTIZED, else fp16)
+    or ready symmetric int4 (codes, s) (b = -8 s, no biases tensor); int32 arrays as is."""
     big = max(float(np.abs(t).max()) for n, t in tensors.items()
               if not isinstance(t, tuple) and t.dtype not in (np.int32, np.uint8) and not n.endswith(".rs"))
     if big > 65504:
@@ -394,7 +392,7 @@ def picture(src, out, model_dir):
 
 
 def vl_template(model_dir):
-    """The checkpoint's chat_template.jinja (jinja2, as server/server.py renders it)."""
+    """The checkpoint's chat_template.jinja (jinja2)."""
     from jinja2.ext import Extension, loopcontrols
     from jinja2.sandbox import ImmutableSandboxedEnvironment
 

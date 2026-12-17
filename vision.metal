@@ -1,10 +1,9 @@
-// vision.metal: LFM3-VL's vision tower and projector, and the processor's resize (vision.h). A copy of apple-m5-max/d1's d1.metal
-// (that runtime's exactness checks hold for it); the text-model kernels in it go unused here.
+// vision.metal: LFM3-VL's vision tower and projector, and the processor's resize (vision.h).
 // Layouts: activations token-major [rows][features] (rows padded to 128, padding rows zero); weights
 // nn.Linear [N][K] fp16 row-major; residual streams fp32. GEMMs and attention run on the tensor units
 // (MetalPerformancePrimitives matmul2d); everything else is small memory-bound kernels.
-// Attention (EXPERIMENTS.md, attention 2 and 3): the score scale is folded into Q by qk_rope (flag 4; the host
-// always sets it), exp2 runs in half (P is half anyway); attn6's lazy row maxima move when a score passes them by 2^LAZY.
+// Attention: the score scale is folded into Q by qk_rope (flag 4; the host always sets it), exp2 runs in half
+// (P is half anyway).
 #define LAZY 8
 #include <metal_stdlib>
 #include <metal_tensor>
@@ -12,13 +11,13 @@
 using namespace metal;
 using namespace mpp::tensor_ops;
 
-struct Prm {           // d1.mm sets it per dispatch
+struct Prm {           // vision.h sets it per dispatch
   uint M, N, K;        // GEMM rows, cols, inner
   uint ldx, ldy;       // row strides (elements) of X / Y
   uint H;              // hidden of a norm
   uint T;              // tokens (attention rows / keys)
   uint Hq, Hkv;        // attention heads
-  uint s;              // keys [0, s) every query sees (d1's set attention: the state)
+  uint s;              // keys [0, s) every query sees (set attention: the state)
   uint rot;            // RoPE: rotated frequency pairs (text)
   float theta, eps;
   uint flag;           // kernel-specific
@@ -73,13 +72,8 @@ kernel void gemm(device const half* X [[buffer(0)]], device const half* W [[buff
   for (uint16_t i = 0; i < c.get_capacity(); ++i)
     if (c.is_valid_element(i)) c[i] = 0;
   const uint K = p.K;
-#ifdef GEMM_SAME  // probe: every simdgroup reads the same operands (cache-resident), timing only
-  device const half* xr = X + (GEMM_SAME == 2 ? size_t(m0) * p.ldx : 0);
-  device const half* wr = W + (GEMM_SAME == 3 ? size_t(n0) * K : 0);
-#else
   device const half* xr = X + size_t(m0) * p.ldx;
   device const half* wr = W + size_t(n0) * K;
-#endif
   (void)ke;
   if constexpr (EPI == 2 || EPI == 6) {  // two weight blocks: SwiGLU (w3 at row N), or the conv gate (x at row p.s)
     auto c3 = op.template get_destination_cooperative_tensor<XT, WT, float>();
@@ -141,16 +135,12 @@ kernel void gemm(device const half* X [[buffer(0)]], device const half* W [[buff
 #define GEMM1(sm, sn, gm, gn, kc, epi, sfx) \
   template [[host_name("gemm_" #sm "_" #sn "_" #gm "_" #gn "_" #kc sfx)]] kernel void gemm<sm, sn, gm, gn, kc, epi>( \
       device const half*, device const half*, device void*, constant Prm&, device const half*, uint3, uint);
-#define GEMM(sm, sn, gm, gn, kc) GEMM1(sm, sn, gm, gn, kc, 0, "") GEMM1(sm, sn, gm, gn, kc, 1, "_f32") \
-  GEMM1(sm, sn, gm, gn, kc, 2, "_swiglu") GEMM1(sm, sn, gm, gn, kc, 3, "_gelu") GEMM1(sm, sn, gm, gn, kc, 4, "_bias") \
-  GEMM1(sm, sn, gm, gn, kc, 5, "_acc") GEMM1(sm, sn, gm, gn, kc, 6, "_gate") GEMM1(sm, sn, gm, gn, kc, 7, "_bsilu")
-// the engine's (d1.mm Engine::gc*) and a few others for --bench-gemm (EXPERIMENTS.md: 64 x 64 a simdgroup spills)
+#define GEMM(sm, sn, gm, gn, kc) GEMM1(sm, sn, gm, gn, kc, 0, "") GEMM1(sm, sn, gm, gn, kc, 2, "_swiglu") \
+  GEMM1(sm, sn, gm, gn, kc, 3, "_gelu") GEMM1(sm, sn, gm, gn, kc, 4, "_bias") GEMM1(sm, sn, gm, gn, kc, 6, "_gate")
 GEMM(32, 64, 2, 2, 64) GEMM(32, 32, 2, 2, 64) GEMM(32, 64, 1, 4, 64) GEMM(32, 32, 1, 4, 64) GEMM(16, 64, 2, 2, 32)
-GEMM(32, 32, 2, 2, 32) GEMM(64, 32, 2, 2, 64) GEMM(64, 64, 2, 2, 64) GEMM(16, 32, 1, 4, 32) GEMM(32, 64, 2, 2, 128)
-GEMM(32, 64, 2, 2, 0) GEMM(32, 32, 2, 2, 0)  // KC 0: whole K in one run (EXPERIMENTS.md: a tie end to end)
 
 // ---------------------------------------------------------------- pictures: the processor's resize and patches
-// The processor's uint8 antialiased bicubic resize (torch's integer path, d1read.resize_uint8): a pass along one axis,
+// The processor's uint8 antialiased bicubic resize (torch's integer path): a pass along one axis,
 // each output the sum of NT fixed-point taps (from the host: lo, q) times the inputs, rounded as (sum + half) >> shift
 // and clamped; integer sums, so bit-exact. Grid (W_out, H_out, 3). axis 1: along the width, else the height.
 struct Rsz { uint W_in, H_in, W_out, H_out, nt, shift, axis; };
@@ -170,7 +160,7 @@ kernel void rsz_pass(device const uchar* src [[buffer(0)]], device uchar* dst [[
   dst[(size_t(y) * r.W_out + x) * 3 + c] = uchar(clamp((s + (1 << (r.shift - 1))) >> r.shift, 0, 255));
 }
 // The resized picture (uint8 [H_out][W_out][3]) to fp16 patches [H_out/16 x W_out/16][1536] in merge-block order, as
-// d1.py's patchify: (u / 255 - 0.5) / 0.5 in float32 (an IEEE division, as numpy's), the picture as a temporal pair.
+// The patches: (u / 255 - 0.5) / 0.5 in float32 (an IEEE division, as numpy's), the picture as a temporal pair.
 // Grid (1536, patches).
 kernel void rsz_patches(device const uchar* img [[buffer(0)]], device half* out [[buffer(1)]], constant Rsz& r [[buffer(2)]],
                         uint2 g [[thread_position_in_grid]]) {
@@ -184,24 +174,6 @@ kernel void rsz_patches(device const uchar* img [[buffer(0)]], device half* out 
 }
 
 // ---------------------------------------------------------------- norms
-// One threadgroup of 256 threads per row; H = 256 NV.
-// Text embedding: h = E[ids[t]] (or image / video feature src[t] >= 0), x = rmsnorm(h) w.
-template <uint NV>
-kernel void embed_norm(device const int* ids [[buffer(0)]], device const int* src [[buffer(1)]], device const half* E [[buffer(2)]],
-                       device const half* feats [[buffer(3)]], device float* h [[buffer(4)]], device half* x [[buffer(5)]],
-                       device const half* w [[buffer(6)]], constant Prm& p [[buffer(7)]], uint m [[threadgroup_position_in_grid]],
-                       uint t [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
-  threadgroup float red[8];
-  const uint H = 256 * NV;
-  device const half* e = src[m] >= 0 ? feats + size_t(src[m]) * H : E + size_t(ids[m]) * H;
-  float v[NV], ss = 0;
-  for (uint j = 0; j < NV; ++j) v[j] = e[t + 256 * j], ss += v[j] * v[j], h[size_t(m) * H + t + 256 * j] = v[j];
-  const float inv = rsqrt(tg_sum(ss, red, sg, lane, 8) / H + p.eps);
-  for (uint j = 0; j < NV; ++j) x[size_t(m) * H + t + 256 * j] = half(v[j] * inv * float(w[t + 256 * j]));
-}
-template [[host_name("embed_norm")]] kernel void embed_norm<8>(device const int*, device const int*, device const half*, device const half*,
-    device float*, device half*, device const half*, constant Prm&, uint, uint, uint, uint);
-
 // h += post ? rmsnorm(o) w_post : o (flag 1: h = ..., the vision embedding); x = rmsnorm(h) w_next
 // (flag 2: x = layernorm(h) w_next + b, the projector's, eps 1e-6).
 template <uint NV, bool POST, typename OT = half>
@@ -250,54 +222,11 @@ kernel void residual_norm(device const OT* o [[buffer(0)]], device float* h [[bu
 }
 #define RESNORM(nv, post, ot, name) template [[host_name(name)]] kernel void residual_norm<nv, post, ot>(device const ot*, device float*, \
     device const half*, device const half*, device half*, constant Prm&, device const half*, uint, uint, uint, uint);
-RESNORM(8, true, half, "residual_norm") RESNORM(4, false, half, "vresidual_norm") RESNORM(4, true, half, "vembed_norm")
-RESNORM(8, true, float, "residual_norm_f") RESNORM(4, false, float, "vresidual_norm_f") RESNORM(3, false, half, "aresidual_norm")
-
-// Gather rows: dst[i] = src[rows[i]] (H halves a row)
-kernel void gather(device const half* src [[buffer(0)]], device const int* rows [[buffer(1)]], device half* dst [[buffer(2)]],
-                   constant Prm& p [[buffer(3)]], uint2 g [[thread_position_in_grid]]) {
-  if (g.x < p.H) dst[size_t(g.y) * p.H + g.x] = src[size_t(rows[g.y]) * p.H + g.x];
-}
-
-kernel void gather_f(device const float* src [[buffer(0)]], device const int* rows [[buffer(1)]], device float* dst [[buffer(2)]],
-                     constant Prm& p [[buffer(3)]], uint2 g [[thread_position_in_grid]]) {
-  if (g.x < p.H) dst[size_t(g.y) * p.H + g.x] = src[size_t(rows[g.y]) * p.H + g.x];
-}
+RESNORM(4, false, half, "vresidual_norm") RESNORM(4, true, half, "vembed_norm")
 
 // ---------------------------------------------------------------- short convolutions
-// Gated inputs (the in_proj GEMM's "_gate" epilogue): g = B x and C, each [rows][H]. Text: y = C * causal_conv7(g).
-kernel void short_conv_g(device const half* g [[buffer(0)]], device const half* w [[buffer(1)]], device half* y [[buffer(2)]],
-                         constant Prm& p [[buffer(3)]], device const half* C [[buffer(4)]], uint2 gid [[thread_position_in_grid]]) {
-  const uint H = p.H, c = gid.x, t0 = gid.y * 16;
-  if (c >= H || t0 >= p.T) return;
-  float win[7], wc[7];
-  for (uint j = 0; j < 7; ++j) wc[j] = w[c * 7 + j];
-  for (uint j = 0; j < 6; ++j) {
-    const int t = int(t0) - 6 + int(j);
-    win[j] = t >= 0 ? float(g[size_t(t) * H + c]) : 0.0f;
-  }
-  for (uint t = t0; t < min(t0 + 16, p.T); ++t) {
-    win[6] = g[size_t(t) * H + c];
-    float acc = 0;
-    for (uint j = 0; j < 7; ++j) acc = fma(wc[j], win[j], acc);
-    y[size_t(t) * H + c] = half(float(C[size_t(t) * H + c]) * acc);
-    for (uint j = 0; j < 6; ++j) win[j] = win[j + 1];
-  }
-}
-// the pruned tail's (compact rows, orig[i]: each one's token)
-kernel void short_conv_cg(device const half* g [[buffer(0)]], device const half* w [[buffer(1)]], device half* y [[buffer(2)]],
-                          constant Prm& p [[buffer(3)]], device const int* orig [[buffer(4)]], device const half* C [[buffer(5)]],
-                          uint2 gid [[thread_position_in_grid]]) {
-  const uint H = p.H, c = gid.x, i = gid.y;
-  if (c >= H || i >= p.T) return;
-  float acc = 0;
-  for (uint j = 0; j < 7; ++j) {
-    if (j > i || orig[i - j] != orig[i] - int(j)) break;
-    acc = fma(float(w[c * 7 + 6 - j]), float(g[size_t(i - j) * H + c]), acc);
-  }
-  y[size_t(i) * H + c] = half(float(C[size_t(i) * H + c]) * acc);
-}
-// Vision: y = C * conv3x3(g) over each frame's patch grid (as vconv)
+// The in_proj GEMM's "_gate" epilogue gives g = B x and C, each [rows][H].
+// y = C * conv3x3(g) over each frame's patch grid
 kernel void vconv_g(device const half* g [[buffer(0)]], device const half* w [[buffer(1)]], device half* y [[buffer(2)]],
                     constant Prm& p [[buffer(3)]], device const int4* fi [[buffer(4)]], device const half* C [[buffer(5)]],
                     uint2 gid [[thread_position_in_grid]]) {
@@ -316,115 +245,6 @@ kernel void vconv_g(device const half* g [[buffer(0)]], device const half* w [[b
     }
   y[size_t(t) * H + c] = half(float(C[size_t(t) * H + c]) * acc);
 }
-// The pruned tail's conv over p.T compact rows (orig[i]: each one's token, increasing): a row's window is the
-// compact rows before it that are its own tokens' predecessors (the answer slots' windows are complete).
-kernel void short_conv_c(device const half* u [[buffer(0)]], device const half* w [[buffer(1)]], device half* y [[buffer(2)]],
-                         constant Prm& p [[buffer(3)]], device const int* orig [[buffer(4)]], device const int* seg [[buffer(5)]],
-                         uint2 g [[thread_position_in_grid]]) {
-  const uint H = p.H, c = g.x, i = g.y;
-  if (c >= H || i >= p.T) return;
-  float acc = 0;
-  for (uint j = 0; j < 7; ++j) {  // tap 6 - j reads token orig[i] - j
-    if (j > i || orig[i - j] != orig[i] - int(j) || orig[i] - int(j) < seg[orig[i]]) break;  // not before its sequence
-    device const half* row = u + size_t(i - j) * 3 * H;
-    acc = fma(float(w[c * 7 + 6 - j]), float(row[c]) * float(row[2 * H + c]), acc);
-  }
-  y[size_t(i) * H + c] = half(float(u[size_t(i) * 3 * H + H + c]) * acc);
-}
-// Text: u = in_proj [T][B | C | x] (3H); y = C * causal_conv7(B * x), zero before token 0.
-// One thread per (channel, block of 16 tokens).
-constant constexpr uint KW = 7, CB = 16;
-kernel void short_conv(device const half* u [[buffer(0)]], device const half* w [[buffer(1)]], device half* y [[buffer(2)]],
-                       constant Prm& p [[buffer(3)]], device const int* seg [[buffer(4)]], uint2 g [[thread_position_in_grid]]) {
-  const uint H = p.H, c = g.x, t0 = g.y * CB;
-  if (c >= H || t0 >= p.T) return;
-  float win[KW], wc[KW];
-  for (uint j = 0; j < KW; ++j) wc[j] = w[c * KW + j];
-  for (uint j = 0; j < KW - 1; ++j) {
-    const int t = int(t0) - int(KW - 1) + int(j);
-    win[j] = t >= seg[t0] ? float(u[size_t(t) * 3 * H + c]) * float(u[size_t(t) * 3 * H + 2 * H + c]) : 0.0f;
-  }
-  for (uint t = t0; t < min(t0 + CB, p.T); ++t) {
-    device const half* row = u + size_t(t) * 3 * H;
-    if (t > t0 && seg[t] == int(t))  // a packed sequence starts: its window holds none of the one before
-      for (uint j = 0; j < KW - 1; ++j) win[j] = 0.0f;
-    win[KW - 1] = float(row[c]) * float(row[2 * H + c]);
-    float acc = 0;
-    for (uint j = 0; j < KW; ++j) acc = fma(wc[j], win[j], acc);
-    y[size_t(t) * H + c] = half(float(row[H + c]) * acc);
-    for (uint j = 0; j < KW - 1; ++j) win[j] = win[j + 1];
-  }
-}
-
-// Vision: u = in_proj [N][B | C | x] (3H); y = C * conv3x3(B * x) over each frame's patch grid (zero padding).
-// Patches are in merge-block order (2 x 2 blocks, raster over blocks, raster inside); fi[t] = (frame's first
-// patch, grid height, grid width).
-kernel void vconv(device const half* u [[buffer(0)]], device const half* w [[buffer(1)]], device half* y [[buffer(2)]],
-                  constant Prm& p [[buffer(3)]], device const int4* fi [[buffer(4)]], uint2 g [[thread_position_in_grid]]) {
-  const uint H = p.H, c = g.x, t = g.y;
-  if (c >= H || t >= p.T) return;
-  const int4 f = fi[t];
-  const int j = int(t) - f.x, Wb = f.z / 2;
-  const int blk = j >> 2, hh = (blk / Wb) * 2 + ((j >> 1) & 1), ww = (blk % Wb) * 2 + (j & 1);
-  float acc = 0;
-  for (int dh = -1; dh <= 1; ++dh)
-    for (int dw = -1; dw <= 1; ++dw) {
-      const int a = hh + dh, b = ww + dw;
-      if (a < 0 || b < 0 || a >= f.y || b >= f.z) continue;
-      const size_t r = size_t(f.x + ((((a >> 1) * Wb + (b >> 1)) << 2) | ((a & 1) << 1) | (b & 1))) * 3 * H;
-      acc = fma(float(w[c * 9 + (dh + 1) * 3 + (dw + 1)]), float(u[r + c]) * float(u[r + 2 * H + c]), acc);
-    }
-  y[size_t(t) * H + c] = half(float(u[size_t(t) * 3 * H + H + c]) * acc);
-}
-
-// ---------------------------------------------------------------- audio (d1-Omni)
-// Downsampler, one clip a dispatch: Conv2d over (mel, time), kernel 3 x 3 (kh over mel, kw over time), stride 2,
-// zero padding 1 (the clip's ends included). Activations are [time][mel][channel].
-// conv_in: one input channel, x = log-mel [T][NM] -> y [T1][NM / 2][C], SiLU.
-kernel void aconv_in(device const half* x [[buffer(0)]], device const half* w [[buffer(1)]], device const half* b [[buffer(2)]],
-                     device half* y [[buffer(3)]], constant Prm& p [[buffer(4)]], uint3 g [[thread_position_in_grid]]) {
-  const uint C = p.H, NM = p.K, c = g.x, f = g.y, t = g.z, F1 = NM / 2;  // p.T: input frames, p.M: output frames
-  if (c >= C || f >= F1 || t >= p.M) return;
-  float acc = float(b[c]);
-  for (int kh = 0; kh < 3; ++kh)
-    for (int kw = 0; kw < 3; ++kw) {
-      const int fi = int(2 * f) - 1 + kh, ti = int(2 * t) - 1 + kw;
-      if (fi < 0 || fi >= int(NM) || ti < 0 || ti >= int(p.T)) continue;
-      acc = fma(float(w[c * 9 + kh * 3 + kw]), float(x[size_t(ti) * NM + fi]), acc);
-    }
-  y[(size_t(t) * F1 + f) * C + c] = half(acc * sigmoid(acc));
-}
-// depthwise 3 x 3, stride 2, + bias (no activation: the 1 x 1 GEMM after it applies its own): [Tin][Fin][C] -> [Tout][Fin / 2][C]
-kernel void adwconv(device const half* x [[buffer(0)]], device const half* w [[buffer(1)]], device const half* b [[buffer(2)]],
-                    device half* y [[buffer(3)]], constant Prm& p [[buffer(4)]], uint3 g [[thread_position_in_grid]]) {
-  const uint C = p.H, Fin = p.K, c = g.x, f = g.y, t = g.z, Fo = Fin / 2;
-  if (c >= C || f >= Fo || t >= p.M) return;
-  float acc = float(b[c]);
-  for (int kh = 0; kh < 3; ++kh)
-    for (int kw = 0; kw < 3; ++kw) {
-      const int fi = int(2 * f) - 1 + kh, ti = int(2 * t) - 1 + kw;
-      if (fi < 0 || fi >= int(Fin) || ti < 0 || ti >= int(p.T)) continue;
-      acc = fma(float(w[c * 9 + kh * 3 + kw]), float(x[(size_t(ti) * Fin + fi) * C + c]), acc);
-    }
-  y[(size_t(t) * Fo + f) * C + c] = half(acc);
-}
-// The encoder's LFM2 short conv, width 3, within each clip: u = in_proj [A][B | C | x], y = C * causal_conv3(B * x);
-// seg[t]: the first row of t's clip (rows before it are zeros to the conv).
-kernel void aconv3(device const half* u [[buffer(0)]], device const half* w [[buffer(1)]], device half* y [[buffer(2)]],
-                   constant Prm& p [[buffer(3)]], device const int* seg [[buffer(4)]], uint2 g [[thread_position_in_grid]]) {
-  const uint H = p.H, c = g.x, t = g.y;
-  if (c >= H || t >= p.T) return;
-  const int s0 = seg[t];
-  float acc = 0;
-  for (int j = 0; j < 3; ++j) {
-    const int r = int(t) - 2 + j;
-    if (r < s0) continue;
-    device const half* row = u + size_t(r) * 3 * H;
-    acc = fma(float(w[c * 3 + j]), float(row[c]) * float(row[2 * H + c]), acc);
-  }
-  y[size_t(t) * H + c] = half(float(u[size_t(t) * 3 * H + H + c]) * acc);
-}
-
 // ---------------------------------------------------------------- attention
 // q / k RMSNorm over the head and RoPE, in place on the fused projection rows qkv [T][ldx]
 // (q heads | k heads | v heads | ...). Grid (Hq + Hkv heads, T), D threads.
@@ -458,15 +278,11 @@ kernel void qk_rope(device half* qkv [[buffer(0)]], device const half* qn [[buff
   }
   r[d] = half((p.flag & 4) && head < p.Hq ? out * LOG2E * rsqrt(float(D)) : out);
 }
-template [[host_name("qk_rope")]] kernel void qk_rope<128>(device half*, device const half*, device const half*, constant Prm&,
-    device const int2*, uint2, uint, uint, uint);
 template [[host_name("vqk_rope")]] kernel void qk_rope<64>(device half*, device const half*, device const half*, constant Prm&,
-    device const int2*, uint2, uint, uint, uint);
-template [[host_name("aqk_rope")]] kernel void qk_rope<96>(device half*, device const half*, device const half*, constant Prm&,
     device const int2*, uint2, uint, uint, uint);
 
 // Flash attention on the tensor units. Query t sees key k iff k < s or lo[t] <= k < hi[t]:
-//   d1's set attention (full layers): the state rows see [0, T), a question's rows the state (s) and their own
+//   set attention (full layers): the state rows see [0, T), a question's rows the state (s) and their own
 //   question; a sliding layer: [t - window + 1, t + 1), s = 0; vision: the frame's patches, s = 0.
 // GATE: the output is multiplied by sigmoid(qkv[t][(Hq + 2 Hkv) D + head]) (text).
 // Register-resident: S = Q K^T stays in the QK op's cooperative tensor,
@@ -575,161 +391,4 @@ kernel void attn(device const half* qkv [[buffer(0)]], device half* O [[buffer(1
 }
 #define ATTN(name, d, g, rb, gate, fk, qreg) template [[host_name(name)]] kernel void attn<d, g, rb, gate, fk, qreg>(device const half*, \
     device half*, device const int*, device const int*, constant Prm&, device const half*, uint2, uint, uint);
-ATTN("attn_text", 128, 4, 1, true, 32, false) ATTN("attn_vision", 64, 2, 4, false, 64, true)
-ATTN("attn_audio", 96, 2, 4, false, 32, true)
-
-// 32 query rows of one head, 64 keys a step, 2 simdgroups. Simdgroup s computes S for all 32 rows over keys
-// 32 s .. 32 s + 31 as a single-simdgroup op (32-row ops reach ~31 T MAC/s; one split over 2 simdgroups only 21 T);
-// the two exchange their block row maxima (one barrier) so both use one base, write P (32 x 64) to threadgroup
-// memory (a second barrier), and a 2-simdgroup op adds P V (O 32 x D split by columns). Both layouts give a lane the
-// same rows (r, r + 8, r + 16, r + 24; bench/probe, probe2), so each lane already holds its O rows' rescales. Row sums
-// stay per simdgroup until the end. Same contract as attn.
-inline uint rs4(int row) { return uint(row) >> 3; }  // a lane's row slot: rows r + 8 j
-template <uint D, bool GATE, uint PR = 1>
-kernel void attn6(device const half* qkv [[buffer(0)]], device half* O [[buffer(1)]], device const int* lo [[buffer(2)]],
-                  device const int* hi [[buffer(3)]], constant Prm& p [[buffer(4)]], device const half* qsrc [[buffer(5)]],
-                  device half* pdev [[buffer(6)]], device const int* slo [[buffer(7)]], device const int* shi [[buffer(8)]],
-                  uint2 tg [[threadgroup_position_in_grid]], uint2 ntg [[threadgroups_per_grid]],
-                  uint sg [[simdgroup_index_in_threadgroup]],
-                  uint lane [[thread_index_in_simdgroup]]) {
-  constexpr uint FQ = 32, FK = 32, FK2 = 64;
-  const uint pr = sg >> 1, sp = sg & 1;  // PR heads (pairs of simdgroups) of one kv head a threadgroup
-  device half (*sP)[FQ * FK2] = (device half (*)[FQ * FK2])(pdev + (size_t(tg.y * ntg.x + tg.x) * PR + pr) * FQ * FK2);
-  using PT = tensor<device half, extents<int32_t, FK2, FQ>, tensor_inline>;
-  threadgroup float sX_[PR][1][2][FQ];
-  threadgroup float (*sX)[2][FQ] = sX_[pr];
-  threadgroup int rng_[PR][2][4];
-  threadgroup int (*rng)[4] = rng_[pr];
-  threadgroup float sL_[PR][2][FQ];
-  threadgroup float (*sL)[FQ] = sL_[pr];
-  const bool own_q = p.flag & 2;
-  const uint NQ = own_q ? p.M : p.T;
-  device const half* qs = own_q ? qsrc : qkv;
-  const uint head = tg.y * PR + pr, hk = head / (p.Hq / p.Hkv), q0 = tg.x * FQ;
-  const uint ld = p.ldx, T = p.T, s = p.s;
-  const float qscale = LOG2E * rsqrt(float(D));
-  using QT = tensor<device half, extents<int32_t, D, FQ>, tensor_inline>;
-  using KT = tensor<device half, extents<int32_t, D, FK>, tensor_inline>;
-  using VT = tensor<device half, extents<int32_t, D / 2, FK2>, tensor_inline>;
-  constexpr auto dqk = matmul2d_descriptor(FQ, FK, D, false, true, false, matmul2d_descriptor::mode::multiply);
-  constexpr auto dpv = matmul2d_descriptor(FQ, D / 2, FK2, false, false, false, matmul2d_descriptor::mode::multiply_accumulate);
-  matmul2d<dpv, execution_simdgroup> pv;
-  matmul2d<dqk, execution_simdgroup> qk;
-  QT tQ((device half*)qs + size_t(q0) * ld + head * D, extents<int32_t, D, FQ>(), array<int32_t, 2>{1, int32_t(ld)});
-  device const half* kb = qkv + (p.Hq + hk) * D;
-  device const half* vb = qkv + (p.Hq + p.Hkv + hk) * D;
-  auto cS = qk.template get_destination_cooperative_tensor<decltype(tQ), KT, float>();
-  auto cO = pv.template get_destination_cooperative_tensor<PT, VT, float>();
-  for (uint16_t i = 0; i < cO.get_capacity(); ++i)
-    if (cO.is_valid_element(i)) cO[i] = 0;
-  uint r0 = 1000;
-  for (uint16_t i = 0; i < cS.get_capacity(); ++i)
-    if (cS.is_valid_element(i)) r0 = min(r0, uint(cS.get_multidimensional_index(i)[1]));
-  // flag 16 (packed sequences): each row's state keys [slo, shi) in place of [0, s)
-  const bool per_row = p.flag & 16;
-  int rlo[4], rhi[4], rsl[4], rsh[4];
-  int kmn = int(T), kmx = 0, lomax = 0, himin = int(T), smn = int(T), smx = 0, slomax = 0, shimin = int(T);
-  for (uint j = 0; j < 4; ++j) {
-    const uint q = q0 + r0 + 8 * j;
-    rlo[j] = q < NQ ? lo[q] : int(T), rhi[j] = q < NQ ? hi[q] : 0;
-    rsl[j] = per_row && q < NQ ? slo[q] : 0, rsh[j] = per_row ? (q < NQ ? shi[q] : 0) : int(s);
-    kmn = min(kmn, rlo[j]), kmx = max(kmx, rhi[j]), lomax = max(lomax, rlo[j]), himin = min(himin, rhi[j]);
-    if (rsh[j] > rsl[j]) smn = min(smn, rsl[j]), smx = max(smx, rsh[j]);
-    slomax = max(slomax, rsl[j]), shimin = min(shimin, rsh[j]);
-  }
-  kmn = simd_min(kmn), kmx = simd_max(kmx), smn = simd_min(smn), smx = simd_max(smx);
-  if (lane == 0) rng[sp][0] = kmn, rng[sp][1] = kmx, rng[sp][2] = smn, rng[sp][3] = smx;
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  const uint kmin = uint(min(rng[0][0], rng[1][0])), kmax = uint(max(rng[0][1], rng[1][1]));
-  const int sa = min(rng[0][2], rng[1][2]), se = max(rng[0][3], rng[1][3]);
-  // the state's keys [a1, e1) first, then the rest from b2 (a row range below the state's: the first interval from it)
-  const uint e1 = se > sa ? (uint(se) + FK2 - 1) / FK2 * FK2 : 0;
-  const uint a1 = se > sa ? min(uint(sa), kmin) / FK2 * FK2 : 0, b2 = max(e1, kmin / FK2 * FK2), e2 = kmax;
-  const uint n1 = (e1 - a1) / FK2, n2 = e2 > b2 ? (e2 - b2 + FK2 - 1) / FK2 : 0;
-  float m_[4] = {-INFINITY, -INFINITY, -INFINITY, -INFINITY}, l_[4] = {0, 0, 0, 0};
-  const bool writer = (lane & 9) == 0;
-  for (uint it = 0; it < n1 + n2; ++it) {
-    const uint kk = (it < n1 ? a1 + it * FK2 : b2 + (it - n1) * FK2), k0 = kk + sp * FK, par = 0;
-    KT tK((device half*)kb + size_t(k0) * ld, extents<int32_t, D, FK>(), array<int32_t, 2>{1, int32_t(ld)});
-    qk.run(tQ, tK, cS);
-    const bool all = k0 + FK <= T && ((int(k0) >= slomax && int(k0 + FK) <= shimin) || (int(k0) >= lomax && int(k0 + FK) <= himin));
-    const bool full_blk = simd_all(all);
-    float x0 = -INFINITY, x1 = -INFINITY, x2 = -INFINITY, x3 = -INFINITY;  // (named, not indexed: an indexed
-#define MLO(J) rlo[J]
-#define MHI(J) rhi[J]
-#define MAXRUN(R, J) { \
-      const uint i = 4 * R; \
-      float4 v = float4(cS[i], cS[i + 1], cS[i + 2], cS[i + 3]); \
-      if (!full_blk) { \
-        const int4 kp = int4(k0 + cS.get_multidimensional_index(i)[0]) + int4(0, 1, 2, 3); \
-        const bool4 ok = kp < int(T) && ((kp >= rsl[J] && kp < rsh[J]) || (kp >= MLO(J) && kp < MHI(J))); \
-        v = select(float4(-INFINITY), v, ok); \
-      } \
-      cS[i] = v.x, cS[i + 1] = v.y, cS[i + 2] = v.z, cS[i + 3] = v.w; \
-      x##J = max(x##J, max(max(v.x, v.y), max(v.z, v.w))); }
-    MAXRUN(0, 0) MAXRUN(1, 1) MAXRUN(2, 0) MAXRUN(3, 1) MAXRUN(4, 2) MAXRUN(5, 3) MAXRUN(6, 2) MAXRUN(7, 3)
-#undef MAXRUN
-#undef MLO
-#undef MHI
-    float x_[4] = {x0, x1, x2, x3};
-    for (uint j = 0; j < 4; ++j) {
-      x_[j] = max(x_[j], simd_shuffle_xor(x_[j], 1)), x_[j] = max(x_[j], simd_shuffle_xor(x_[j], 8));
-      if (writer) sX[par][sp][r0 + 8 * j] = x_[j];
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    float b_[4], a_[4];
-    bool mv = false;
-    for (uint j = 0; j < 4; ++j) {
-      const float x = max(x_[j], sX[par][sp ^ 1][r0 + 8 * j]);
-      const bool m = x > m_[j] + float(LAZY);
-      const float n = m ? x : m_[j];
-      b_[j] = n == -INFINITY ? 0.0f : n;
-      a_[j] = m ? exp2(m_[j] - b_[j]) : 1.0f;
-      m_[j] = n, mv |= m;
-    }
-    float s0 = 0, s1 = 0, s2 = 0, s3 = 0;
-    const float b0 = b_[0], b1 = b_[1], b2_ = b_[2], b3 = b_[3];
-#define EXPRUN(R, J, BJ) { \
-      const uint i = 4 * R; \
-      const auto ix = cS.get_multidimensional_index(i); \
-      const half4 xh = half4(float4(cS[i], cS[i + 1], cS[i + 2], cS[i + 3]) - BJ); \
-      const half4 e = exp2(xh); \
-      *(device half4*)&sP[par][ix[1] * FK2 + sp * FK + ix[0]] = e; \
-      s##J += float(e.x) + float(e.y) + float(e.z) + float(e.w); }
-    EXPRUN(0, 0, b0) EXPRUN(1, 1, b1) EXPRUN(2, 0, b0) EXPRUN(3, 1, b1) EXPRUN(4, 2, b2_) EXPRUN(5, 3, b3) EXPRUN(6, 2, b2_) EXPRUN(7, 3, b3)
-#undef EXPRUN
-    float sm[4] = {s0, s1, s2, s3};
-    for (uint j = 0; j < 4; ++j) l_[j] = l_[j] * a_[j] + sm[j];
-    threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
-    if (simd_any(mv))  // both simdgroups decide alike (the same maxima)
-      for (uint16_t i = 0; i < cO.get_capacity(); ++i)
-        if (cO.is_valid_element(i)) {
-          const uint j = rs4(cO.get_multidimensional_index(i)[1]);
-          cO[i] *= (j == 0 ? a_[0] : j == 1 ? a_[1] : j == 2 ? a_[2] : a_[3]);
-        }
-    PT tP(sP[par], extents<int32_t, FK2, FQ>());
-    VT tV((device half*)vb + size_t(kk) * ld + sp * (D / 2), extents<int32_t, D / 2, FK2>(), array<int32_t, 2>{1, int32_t(ld)});
-    pv.run(tP, tV, cO);
-  }
-  for (uint j = 0; j < 4; ++j) {
-    l_[j] += simd_shuffle_xor(l_[j], 1), l_[j] += simd_shuffle_xor(l_[j], 8);
-    if (writer) sL[sp][r0 + 8 * j] = l_[j];
-  }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  const uint QS = p.Hq * D, gcol = (p.Hq + 2 * p.Hkv) * D + head;
-  float inv[4];
-  for (uint j = 0; j < 4; ++j) {
-    const uint r = r0 + 8 * j, q = q0 + r;
-    inv[j] = (GATE && q < NQ ? sigmoid(float(qs[size_t(q) * ld + gcol])) : 1.0f) / (sL[0][r] + sL[1][r]);
-  }
-  for (uint16_t i = 0; i < cO.get_capacity(); ++i) {
-    if (!cO.is_valid_element(i)) continue;
-    const auto ix = cO.get_multidimensional_index(i);  // (dim, row)
-    const uint qq = q0 + ix[1];
-    if (qq >= NQ) continue;
-    const uint j = rs4(ix[1]);
-    O[size_t(qq) * QS + head * D + (sp * (D / 2)) + ix[0]] = half(cO[i] * (j == 0 ? inv[0] : j == 1 ? inv[1] : j == 2 ? inv[2] : inv[3]));
-  }
-}
-template [[host_name("attn6_text2")]] kernel void attn6<128, true, 2>(device const half*, device half*, device const int*, device const int*,
-    constant Prm&, device const half*, device half*, device const int*, device const int*, uint2, uint2, uint, uint);
+ATTN("attn_vision", 64, 2, 4, false, 64, true)
