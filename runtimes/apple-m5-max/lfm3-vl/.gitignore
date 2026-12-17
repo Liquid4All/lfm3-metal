@@ -1,0 +1,6 @@
+/lfm
+/models
+/.venv/
+__pycache__/
+captures/
+*.metallib
