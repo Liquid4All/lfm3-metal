@@ -1,1 +1,0 @@
-{"model": "lfm3-vl-2b-qad-q4.bin", "draft": "lfm3-vl-2b-dflash2-q4g32-mix96k.bin", "vision": "lfm3-vl-2b-vision-f16.bin", "model_dir": "LFM3-VL-2B", "alias": "lfm3-vl-2b", "sampling": {"temperature": 0.1, "top_k": 50, "top_p": 1.0, "min_p": 0.0, "repeat_penalty": 1.1}}
