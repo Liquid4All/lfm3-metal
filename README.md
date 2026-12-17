@@ -1,5 +1,7 @@
 # lfm3-metal
 
+![The chat answering a question at over 2,000 tokens per second](demo.gif)
+
 A terminal chat for LFM3-1.7B and LFM3-VL-2B on Apple silicon, with DFlash2 speculative decoding. One Metal
 engine written for batch size 1, the published GGUF files as weights.
 
@@ -13,14 +15,14 @@ Needs an M5-family Mac (Metal 4), Xcode's command line tools and [uv](https://do
 
 ```bash
 make
-uv venv .venv && uv pip install --python .venv/bin/python numpy "tokenizers<1" huggingface_hub gguf jinja2 pillow
-.venv/bin/python chat.py            # LFM3-1.7B
-.venv/bin/python chat.py --vision   # LFM3-VL-2B; /image PATH attaches a picture
+uv run chat.py            # LFM3-1.7B
+uv run chat.py --vision   # LFM3-VL-2B; /image PATH attaches a picture
 ```
 
 The first run downloads the GGUF files from Hugging Face (about 1.5 GB for text, 2.4 GB for vision) and
 prepares the engine's files in `models/`, which takes about a minute. `--plain` runs without the drafter,
-`--greedy` with greedy decoding; `chat.py --help` lists the rest.
+`--greedy` with greedy decoding; `uv run chat.py --help` lists the rest. The Python packages are listed in
+`pyproject.toml`; uv installs them on the first run.
 
 ## Files
 

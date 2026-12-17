@@ -1,0 +1,6 @@
+[project]
+name = "lfm3-metal"
+version = "0.1.0"
+description = "A terminal chat for LFM3 on Apple silicon with DFlash2 speculative decoding"
+requires-python = ">=3.10"
+dependencies = ["numpy", "tokenizers<1", "huggingface_hub", "gguf", "jinja2", "pillow"]
