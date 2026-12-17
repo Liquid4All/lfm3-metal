@@ -1,6 +1,6 @@
 # lfm3-metal
 
-![The chat answering a question at over 2,000 tokens per second](demo.gif)
+![The chat answering a question at about 1,900 tokens per second](demo.gif)
 
 A terminal chat for LFM3-1.7B and LFM3-VL-2B on Apple silicon, with DFlash2 speculative decoding. One Metal
 engine written for batch size 1, the published GGUF files as weights.
