@@ -26,6 +26,8 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: ai.liquid.liquid-pipette
         INFOPLIST_KEY_CFBundleDisplayName: LFM3
         GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_FILE: App/Info.plist  # LFMCommit, which each record carries
+        LFM_COMMIT: unknown  # xcodebuild ... LFM_COMMIT=$(git describe --always --dirty)
         INFOPLIST_KEY_UILaunchScreen_Generation: YES
         MARKETING_VERSION: "0.1"
         CURRENT_PROJECT_VERSION: "1"

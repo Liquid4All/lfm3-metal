@@ -27,7 +27,7 @@ The reference needs an M5-family Mac: on an M3 Max the same commands print wrong
 ```bash
 (cd ios && xcodegen)   # only after editing project.yml
 xcodebuild -project ios/Pipette.xcodeproj -scheme Pipette -destination generic/platform=iOS \
-  -derivedDataPath build -allowProvisioningUpdates build   # signs for team 353N5JSDGZ
+  -derivedDataPath build -allowProvisioningUpdates LFM_COMMIT=$(git describe --always --dirty) build   # team 353N5JSDGZ
 xcrun devicectl device install app --device <device> build/Build/Products/Debug-iphoneos/Pipette.app
 xcrun devicectl device copy to --device <device> --domain-type appDataContainer \
   --domain-identifier ai.liquid.liquid-pipette --source models/LFM3-1.7B-QAD-Q4_0.bin --destination Documents/lfm3/model.bin
@@ -43,10 +43,41 @@ waits poll every 3 s and fail with `device_not_ready` after `--max-wait` seconds
 state and the die temperature, but not the CPU check. The die temperature comes from private IOHID sensors, so never
 submit this app to the App Store or TestFlight.
 
-The app is driven headless, one command per launch: `status` prints the files, the charger, the readiness criteria
-and memory; `run` prints the token ids, the CLI's timing lines and the memory footprint; `clean` deletes
-`Documents/lfm3`. Each exits when done. Opened on the phone, it shows status, and its Status, Plain, DFlash2 and Clean
-buttons run the same commands. Run `clean` before the phone goes back to the farm.
+The app is driven headless, one command per launch, and each command exits when done:
+- `status` prints the build, the files, the charger, the readiness criteria and memory.
+- `run` prints the token ids, the CLI's timing lines, the load time, memory and one JSON record.
+- `bench` runs the SpecForge benchmark below.
+- `clean` deletes `Documents/lfm3`, results included. Run it before the phone goes back to the farm.
+
+Opened on the phone, the app shows status. Its Status, Plain, DFlash2, Bench and Clean buttons run the same commands.
 
 The app's `--draft` is the CLI's `--draft DRAFT.bin --tree`. With the same flags, the phone's ids should match the
 Mac's.
+
+## The SpecForge benchmark
+
+`bench/run.py` and `bench/specforge/` are the benchmark `bench/` held before 4c8345a: SpecForge's five sets, the
+first 10 prompts of each, thinking on, up to 8,192 tokens a reply. On the phone, `bench` runs that file's three
+setups, interleaved per prompt:
+- `plain-card`: no drafter, the model card's sampling,
+- `dflash2`: the drafter, greedy,
+- `dflash2-card`: the drafter with the card's sampling.
+
+Each run is the same as a `run`: the charger wait, the gate, the model loaded, the gate again. Each run appends one
+JSON line to `Documents/lfm3/bench.jsonl` with `run.py`'s fields (`set`, `id`, `setup`, `tokens`, `n`, `seconds`,
+`cycles`). The line also carries the build commit, device, iOS, flags, start time, load and prefill times, GPU time,
+footprints, power, Low Power Mode, and the gate's readings before the load, before the run and after the run. Runs
+already in the file are skipped, so relaunching resumes.
+
+```bash
+uv run --with transformers python ios/bench/phone_prompts.py models/LFM3-1.7B models/prompts.txt   # run.py's ids
+xcrun devicectl device copy to --device <device> --domain-type appDataContainer \
+  --domain-identifier ai.liquid.liquid-pipette --source models/prompts.txt --destination Documents/lfm3/prompts.txt
+xcrun devicectl device process launch --console --terminate-existing --device <device> ai.liquid.liquid-pipette \
+  bench [--per N] [--out NAME] [--max-wait 300] [--skip-thermal]
+xcrun devicectl device copy from --device <device> --domain-type appDataContainer \
+  --domain-identifier ai.liquid.liquid-pipette --source Documents/lfm3/bench.jsonl --destination bench.jsonl
+python ios/bench/run.py --report bench.jsonl   # run.py's table: per set, tok/s (tokens a verify), same as plain-card
+```
+
+`phone_prompts.py` exits unless the ids hash to `run.py`'s `IDS_SHA256`, the ids Piotr's numbers were measured on.

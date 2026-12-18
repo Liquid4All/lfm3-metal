@@ -12,12 +12,12 @@ let pollInterval: Duration = .seconds(3)
 
 /// The clients app's external power wait (Run/RunCell.swift, waitForExternalPower), ahead of the gate: polls until the
 /// phone is charging or plugged in and full, or throws `device_not_ready` after `maxWait`.
-func waitForExternalPower(maxWait: Duration) throws -> String {
+func waitForExternalPower(maxWait: Duration) throws -> UIDevice.BatteryState {
   let started = ContinuousClock.now
   var reported = false
   while true {
     let state = batteryState()
-    if state == .charging || state == .full { return "power: " + powerWord(state) }
+    if state == .charging || state == .full { return state }
     let elapsed = ContinuousClock.now - started
     if elapsed >= maxWait { throw Failure(description: "device_not_ready after \(maxWait): external power could not be confirmed") }
     if !reported {
@@ -40,33 +40,50 @@ func powerWord(_ state: UIDevice.BatteryState) -> String {
   [.charging: "charging", .full: "plugged in, full", .unplugged: "on battery"][state] ?? "unknown"
 }
 
-/// Polls until the device is ready, or throws `device_not_ready` after `maxWait`. `skipThermal` waives the thermal
-/// state and die criteria; the CPU one always applies. An unreadable die sensor falls back to the thermal state.
-func waitUntilReady(maxWait: Duration, skipThermal: Bool) throws -> String {
-  let started = ContinuousClock.now
-  while true {
-    let polled = ContinuousClock.now
-    let state = ProcessInfo.processInfo.thermalState
-    let die = dieC()
-    let busy = busyCores()
-    let thermalOk = skipThermal || (state == .nominal && die.map { $0 < maxDieC } ?? true)
-    let cpuOk = busy.map { $0 < maxBusyCores } ?? false
-    let observed = summary(state, die, busy, skipThermal)
-    let elapsed = ContinuousClock.now - started
-    if thermalOk && cpuOk { return String(format: "readiness: ready after %.0f s, ", elapsed / .seconds(1)) + observed }
-    if elapsed >= maxWait { throw Failure(description: "device_not_ready after \(maxWait): \(observed)") }
-    say("readiness: waiting, \(observed)")
-    let rest = min(max(.zero, pollInterval - (ContinuousClock.now - polled)), maxWait - elapsed)
-    Thread.sleep(forTimeInterval: rest / .seconds(1))
+/// The gate's criteria read once, and how long the gate waited for them.
+struct Reading {
+  let state: ProcessInfo.ThermalState
+  let die: Double?
+  let busy: Double?
+  var waited: Double = 0  // seconds
+
+  static func now() -> Reading { Reading(state: ProcessInfo.processInfo.thermalState, die: dieC(), busy: busyCores()) }
+
+  /// e.g. `thermal=state:nominal die:42C(hot) cpu=busy:0.4cores(ok)`, as the clients app logs it.
+  func summary(skipThermal: Bool = false) -> String {
+    let dieField = die.map { String(format: "die:%.0fC(%@)", $0, $0 < maxDieC ? "ok" : "hot") } ?? "die:unreadable"
+    let cpuField = busy.map { String(format: "cpu=busy:%.1fcores(%@)", $0, $0 < maxBusyCores ? "ok" : "busy") } ?? "cpu=busy:unreadable"
+    return "thermal=state:\(thermalWord(state))\(skipThermal ? "[SKIPPED]" : "") \(dieField) \(cpuField)"
+  }
+
+  var record: [String: Any] {
+    ["thermal_state": thermalWord(state), "die_c": die ?? NSNull(), "busy_cores": busy ?? NSNull(), "waited_s": waited]
   }
 }
 
-/// e.g. `thermal=state:nominal die:42C(hot) cpu=busy:0.4cores(ok)`, as the clients app logs it.
-func summary(_ state: ProcessInfo.ThermalState, _ die: Double?, _ busy: Double?, _ skipThermal: Bool) -> String {
-  let word = [.nominal: "nominal", .fair: "fair", .serious: "serious", .critical: "critical"][state] ?? "unknown"
-  let dieField = die.map { String(format: "die:%.0fC(%@)", $0, $0 < maxDieC ? "ok" : "hot") } ?? "die:unreadable"
-  let cpuField = busy.map { String(format: "cpu=busy:%.1fcores(%@)", $0, $0 < maxBusyCores ? "ok" : "busy") } ?? "cpu=busy:unreadable"
-  return "thermal=state:\(word)\(skipThermal ? "[SKIPPED]" : "") \(dieField) \(cpuField)"
+func thermalWord(_ state: ProcessInfo.ThermalState) -> String {
+  [.nominal: "nominal", .fair: "fair", .serious: "serious", .critical: "critical"][state] ?? "unknown"
+}
+
+/// Polls until the device is ready, or throws `device_not_ready` after `maxWait`. `skipThermal` waives the thermal
+/// state and die criteria; the CPU one always applies. An unreadable die sensor falls back to the thermal state.
+func waitUntilReady(maxWait: Duration, skipThermal: Bool) throws -> Reading {
+  let started = ContinuousClock.now
+  while true {
+    let polled = ContinuousClock.now
+    var r = Reading.now()
+    let thermalOk = skipThermal || (r.state == .nominal && r.die.map { $0 < maxDieC } ?? true)
+    let cpuOk = r.busy.map { $0 < maxBusyCores } ?? false
+    let elapsed = ContinuousClock.now - started
+    if thermalOk && cpuOk {
+      r.waited = elapsed / .seconds(1)
+      return r
+    }
+    if elapsed >= maxWait { throw Failure(description: "device_not_ready after \(maxWait): \(r.summary(skipThermal: skipThermal))") }
+    say("readiness: waiting, \(r.summary(skipThermal: skipThermal))")
+    let rest = min(max(.zero, pollInterval - (ContinuousClock.now - polled)), maxWait - elapsed)
+    Thread.sleep(forTimeInterval: rest / .seconds(1))
+  }
 }
 
 func dieC() -> Double? {

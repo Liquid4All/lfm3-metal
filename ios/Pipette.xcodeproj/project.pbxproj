@@ -17,6 +17,7 @@
 /* Begin PBXFileReference section */
 		09B124B131427A474F6A553E /* PipetteApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PipetteApp.swift; sourceTree = "<group>"; };
 		0D1255D99D7753BE0605952F /* Pipette.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = Pipette.entitlements; sourceTree = "<group>"; };
+		1C5BF8A7ABEA64558929F13C /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
 		614378E5A810C94E9011023A /* lfm.mm */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.objcpp; path = lfm.mm; sourceTree = "<group>"; };
 		70A937ADFD9ACB1008860370 /* lfm.metal */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.metal; path = lfm.metal; sourceTree = "<group>"; };
 		8E8FED3B0488B0D4EE443F3F /* Thermal.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = Thermal.m; sourceTree = "<group>"; };
@@ -59,6 +60,7 @@
 			isa = PBXGroup;
 			children = (
 				E70BFAE2EF844075B97C706F /* Bridging.h */,
+				1C5BF8A7ABEA64558929F13C /* Info.plist */,
 				0D1255D99D7753BE0605952F /* Pipette.entitlements */,
 				09B124B131427A474F6A553E /* PipetteApp.swift */,
 				A355AF68AEA0A5B15F7A8A94 /* Readiness.swift */,
@@ -210,12 +212,14 @@
 					"LFM_LIB=1",
 				);
 				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_FILE = App/Info.plist;
 				INFOPLIST_KEY_CFBundleDisplayName = LFM3;
 				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
+				LFM_COMMIT = unknown;
 				MARKETING_VERSION = 0.1;
 				MTL_LANGUAGE_REVISION = Metal40;
 				PRODUCT_BUNDLE_IDENTIFIER = "ai.liquid.liquid-pipette";
@@ -307,12 +311,14 @@
 					"LFM_LIB=1",
 				);
 				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_FILE = App/Info.plist;
 				INFOPLIST_KEY_CFBundleDisplayName = LFM3;
 				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
+				LFM_COMMIT = unknown;
 				MARKETING_VERSION = 0.1;
 				MTL_LANGUAGE_REVISION = Metal40;
 				PRODUCT_BUNDLE_IDENTIFIER = "ai.liquid.liquid-pipette";
