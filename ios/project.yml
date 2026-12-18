@@ -1,0 +1,40 @@
+# xcodegen spec for Pipette.xcodeproj; run `xcodegen` in this folder after editing it.
+name: Pipette
+options:
+  deploymentTarget:
+    # lfm.metal built for iOS 26 decodes garbage on iOS 27 (the tensor kernels assume a layout); 27 matches the
+    # kernels compiled at run time.
+    iOS: "27.0"
+settings:
+  base:
+    DEVELOPMENT_TEAM: 353N5JSDGZ
+    CODE_SIGN_STYLE: Automatic
+    CODE_SIGN_IDENTITY: Apple Development
+targets:
+  Pipette:
+    type: application
+    platform: iOS
+    sources:
+      - App
+      - path: ../lfm.mm
+      - path: ../lfm.h
+      - path: ../lfm.metal
+    settings:
+      base:
+        # The internal-pipette-clients app's id: the farm iPhones are provisioned for it, and their Single App Mode
+        # launches no other.
+        PRODUCT_BUNDLE_IDENTIFIER: ai.liquid.liquid-pipette
+        INFOPLIST_KEY_CFBundleDisplayName: LFM3
+        GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_KEY_UILaunchScreen_Generation: YES
+        MARKETING_VERSION: "0.1"
+        CURRENT_PROJECT_VERSION: "1"
+        TARGETED_DEVICE_FAMILY: "1"
+        SUPPORTED_PLATFORMS: iphoneos
+        CODE_SIGN_ENTITLEMENTS: App/Pipette.entitlements
+        SWIFT_VERSION: "5.0"
+        SWIFT_OBJC_BRIDGING_HEADER: App/Bridging.h
+        CLANG_CXX_LANGUAGE_STANDARD: c++17
+        CLANG_ENABLE_OBJC_ARC: YES
+        GCC_PREPROCESSOR_DEFINITIONS: ["$(inherited)", "LFM_LIB=1"]
+        MTL_LANGUAGE_REVISION: Metal40
