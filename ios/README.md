@@ -70,9 +70,13 @@ footprints, power, Low Power Mode, and the gate's readings before the load, befo
 already in the file are skipped, so relaunching resumes.
 
 ```bash
+hf download LiquidAI/LFM3-1.7B tokenizer_config.json chat_template.jinja special_tokens_map.json \
+  --local-dir models/LFM3-1.7B   # run.py renders with transformers' chat template; prepare fetches only the tokenizer
 uv run --with transformers python ios/bench/phone_prompts.py models/LFM3-1.7B models/prompts.txt   # run.py's ids
+uv run python ios/bench/bf16_drafter.py models/LFM3-1.7B-DFlash2-BF16.bin   # the drafter of Piotr's numbers
 xcrun devicectl device copy to --device <device> --domain-type appDataContainer \
   --domain-identifier ai.liquid.liquid-pipette --source models/prompts.txt --destination Documents/lfm3/prompts.txt
+# and models/LFM3-1.7B-DFlash2-BF16.bin as Documents/lfm3/draft.bin
 xcrun devicectl device process launch --console --terminate-existing --device <device> ai.liquid.liquid-pipette \
   bench [--per N] [--out NAME] [--max-wait 300] [--skip-thermal]
 xcrun devicectl device copy from --device <device> --domain-type appDataContainer \
@@ -81,3 +85,6 @@ python ios/bench/run.py --report bench.jsonl   # run.py's table: per set, tok/s 
 ```
 
 `phone_prompts.py` exits unless the ids hash to `run.py`'s `IDS_SHA256`, the ids Piotr's numbers were measured on.
+His numbers used a drafter made from `LFM3-1.7B-DFlash2-BF16.gguf`. `bf16_drafter.py` makes one from it with
+`lfm.prepare`'s steps. Its sha256 differs from his `3f6318eb...`, because his converter was removed in 4c8345a, but
+the source is the same. `lfm.prepare`'s own drafter comes from the Q4_0 GGUF, whose selector codebooks are Q8_0, so its acceptance can differ.

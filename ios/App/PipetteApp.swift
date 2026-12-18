@@ -89,6 +89,7 @@ final class Tokens {
 struct Run {
   let lines: [String]
   let record: [String: Any]  // run.py's n, seconds, cycles and tokens, and what explains them
+  let stats: lfm_stats
 }
 
 // One run as the CLI makes it: the charger, the gate, the model loaded, the gate again, the prompt decoded.
@@ -143,13 +144,13 @@ func runOnce(_ o: Options, prompt: [Int32], echo: Bool) throws -> Run {
   var record = environment()
   record.merge([
     "started": started, "flags": o.args.joined(separator: " "), "power": powerWord(power),
-    "tokens": tokens.ids.map(Int.init), "n": Int(max(s.tokens - 1, 0)), "seconds": s.tokens > 1 ? s.decode_ms / 1e3 : 0,
+    "tokens": tokens.ids.map(Int.init), "n": Int(max(s.tokens - 1, 0)), "seconds": s.tokens > 1 ? s.decode_ms / 1e3 : 0.0,
     "cycles": Int(s.cycles), "accepted": Int(s.accepted), "gpu_ms": s.gpu_ms,
     "prompt_tokens": Int(s.prompt_tokens), "prefill_ms": s.prefill_ms, "load_ms": loadMs,
     "footprint_loaded_mib": loaded.map { Int($0.now) } ?? NSNull(), "peak_since_launch_mib": peak.map { Int($0.peak) } ?? NSNull(),
     "gate_before_load": beforeLoad.record, "gate_before_run": beforeRun.record, "after_run": after.record,
   ]) { $1 }
-  return Run(lines: lines, record: record)
+  return Run(lines: lines, record: record, stats: s)
 }
 
 func promptIds(_ text: Substring) throws -> [Int32] {
@@ -212,8 +213,8 @@ func bench(_ args: [String]) throws -> String {
       record.merge(["set": set, "id": id, "setup": name]) { $1 }
       try handle.write(contentsOf: Data((try json(record) + "\n").utf8))
       ran += 1
-      let n = record["n"] as! Int, seconds = record["seconds"] as! Double, cycles = record["cycles"] as! Int
-      say("\(set) \(id) \(name) \(n) tokens" + (seconds > 0 ? String(format: ", %.1f tok/s", Double(n) / seconds) : "")
+      let n = Int(max(r.stats.tokens - 1, 0)), cycles = Int(r.stats.cycles)
+      say("\(set) \(id) \(name) \(n) tokens" + (n > 0 ? String(format: ", %.1f tok/s", Double(n) / r.stats.decode_ms * 1e3) : "")
           + (cycles > 0 ? String(format: " (%.2f a verify)", Double(n) / Double(cycles)) : ""))
     }
   }
