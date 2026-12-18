@@ -1008,9 +1008,6 @@ static void set_decoding(Engine& eng, int nodes, float temp, int top_k, unsigned
 template <typename Emit>
 static lfm_stats generate(Engine& eng, const std::vector<int>& prompt, int n, int eos, bool warmup, Emit&& emit) {
   lfm_stats r = {};
-  id<MTLCommandBuffer> barrier = [eng.q commandBuffer];  // a run that threw can leave GPU work queued on these buffers
-  [barrier commit];
-  [barrier waitUntilCompleted];
   const int P = r.prompt_tokens = int(prompt.size());
   memcpy(eng.tokens.contents, prompt.data(), P * 4);
   int* tok = (int*)eng.tokens.contents;
@@ -1096,35 +1093,40 @@ static void fail(const std::exception& x, char* err, size_t err_len) {
   if (err && err_len) snprintf(err, err_len, "%s", x.what());
 }
 
+// The pools sit outside the try: a pool left by an exception is not drained.
 lfm_engine* lfm_open(const char* model, const char* draft, int ctx, int max_prompt, char* err, size_t err_len) {
-  try {
-    @autoreleasepool {
-      max_prompt = std::max(max_prompt, 64);
-      return new lfm_engine{{model, ctx, max_prompt, draft}, ctx, max_prompt};
+  @autoreleasepool {
+    try {
+      return new lfm_engine{{model, ctx, std::max(max_prompt, 64), draft}, ctx, max_prompt};
+    } catch (const std::exception& x) {
+      fail(x, err, err_len);
+      return nullptr;
     }
-  } catch (const std::exception& x) {
-    fail(x, err, err_len);
-    return nullptr;
   }
 }
 
 int lfm_generate(lfm_engine* e, const int* prompt, int n_prompt, int n, int eos, int nodes, float temp, int top_k,
                  unsigned seed, float repeat_penalty, int warmup, void (*on_token)(int token, void* user), void* user,
                  lfm_stats* stats, char* err, size_t err_len) {
-  try {
-    @autoreleasepool {
+  @autoreleasepool {
+    try {
+      id<MTLCommandBuffer> barrier = [e->eng.q commandBuffer];  // a run that threw can leave GPU work queued on st & co
+      [barrier commit];
+      [barrier waitUntilCompleted];
       if (n_prompt < 1 || n_prompt > e->max_prompt || n < 1 || n > e->ctx - 64 - n_prompt)
         die("a prompt of 1 .. max_prompt tokens, and prompt + n + 64 <= ctx");
+      if (std::any_of(prompt, prompt + n_prompt, [&](int t) { return t < 0 || t >= e->eng.m.V; }))
+        die("a prompt token outside the vocabulary of " + std::to_string(e->eng.m.V));
       e->eng.tree = e->eng.spec;
       set_decoding(e->eng, nodes, temp, top_k, seed, repeat_penalty);
       const lfm_stats r = generate(e->eng, std::vector<int>(prompt, prompt + n_prompt), n, eos, warmup,
                                    [&](int t) { if (on_token) on_token(t, user); });
       if (stats) *stats = r;
       return 0;
+    } catch (const std::exception& x) {
+      fail(x, err, err_len);
+      return -1;
     }
-  } catch (const std::exception& x) {
-    fail(x, err, err_len);
-    return -1;
   }
 }
 

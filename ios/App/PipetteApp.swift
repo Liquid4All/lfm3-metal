@@ -1,5 +1,6 @@
 import Metal
 import SwiftUI
+import UIKit
 import os
 
 // The Mac makes these files and devicectl copies them in (ios/README.md): model.bin, draft.bin, prompt.txt.
@@ -73,7 +74,9 @@ func bench(_ o: Options) throws -> String {
   let gate = { try waitUntilReady(maxWait: .seconds(o.maxWait), skipThermal: o.skipThermal) }
   let beforeLoad = try gate()
   say(beforeLoad)
-  guard let e = lfm_open(files.appendingPathComponent("model.bin").path, draft, max(o.ctx, P + o.n + 64), P, &err, errLen) else {
+  let ctx = max(Int(o.ctx), Int(P) + Int(o.n) + 64)
+  guard ctx <= Int(Int32.max) - 64 else { throw Failure(description: "-n and --ctx: at most \(Int32.max - 64) positions") }
+  guard let e = lfm_open(files.appendingPathComponent("model.bin").path, draft, Int32(ctx), P, &err, errLen) else {
     throw Failure(description: String(cString: err))
   }
   defer { lfm_close(e) }
@@ -118,6 +121,8 @@ let commands = ["status", "run", "clean"]
 
 // The same commands from devicectl and from the screen, off the main thread: status and run wait.
 func command(_ name: String, _ args: [String]) throws -> String {
+  DispatchQueue.main.sync { UIApplication.shared.isIdleTimerDisabled = true }  // a lock would suspend a wait or a run
+  defer { DispatchQueue.main.sync { UIApplication.shared.isIdleTimerDisabled = false } }
   switch name {
   case "status": return status()
   case "run": return try bench(Options(args))
@@ -160,7 +165,7 @@ struct PipetteApp: App {
 
 struct ContentView: View {
   @State private var log = ""
-  @State private var busy = false
+  @State private var busy = CommandLine.arguments.contains(where: commands.contains)  // a headless command owns the app
   @State private var confirmClean = false
 
   var body: some View {
