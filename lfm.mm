@@ -153,6 +153,9 @@ struct Engine {
   void pf_plan(const Model& mm, const std::string& w) {
     pfq.push_back({w, mm.wt, mm.toff.at(w), size_t((kdim_n(mm, w) + 31) / 32) * (kdim(mm, w) / 64) * 1152});
   }
+  void pf_plan_q(const Model& mm, const std::string& w) {
+    pfq.push_back({w, mm.wq, mm.qoff.at(w), mm.bytes.at(w)});
+  }
   void pf_drop(const std::string& w) {
     while (!pfq.empty() && pfq.front().w == w) pfq.pop_front();
   }
@@ -488,7 +491,7 @@ struct Engine {
     d.xn = next == "final_norm";  // the last norm also gives ||x|| for the head's bounds
     if (tap_i >= 0) d.tapN = uint32_t(taps.size()) * m.H, d.tapK = tap_i * m.H;
     const char* kn = M == 1 ? "residual_norm" : M <= VMAX ? "residual_norm_v" : "residual_norm_pf";
-    const int extra = M > 1 && M <= VMAX ? pf_take(d, 0, 64 << 10) : 0;
+    const int extra = M <= VMAX ? pf_take(d, 0, M == 1 ? (32 << 10) : (64 << 10)) : 0;
     set(e, kn, {{o, 0}, {h, 0}, {m.buf, m.at(post)}, {m.buf, m.at(next)}, {x, 0}}, d);
     [e setBuffer:tap_i >= 0 ? tap : x offset:tap_i >= 0 ? size_t(tap_row) * taps.size() * m.H * 2 : 0 atIndex:6];
     [e setBuffer:xnb offset:0 atIndex:7];
@@ -506,9 +509,19 @@ struct Engine {
     forward_body(e, M, pos0, verify);
   }
   void forward_prep(int M, bool verify) {
-    pf_on = verify;
+    pf_on = verify || M == 1;
     if (!verify || !cyc) pfq.clear();
-    if (pf_on && pfq.empty()) plan_verify();
+    if (verify && pfq.empty()) plan_verify();
+    else if (!verify && M == 1) plan_decode();
+  }
+  void plan_decode() {
+    for (int l = 0; l < m.L; ++l) {
+      const std::string P = "L" + std::to_string(l) + ".";
+      for (const char* w : m.types[l] == 'c' ? std::initializer_list<const char*>{"in_proj", "out_proj", "w13", "w2"}
+                                             : std::initializer_list<const char*>{"qkvg", "o_proj", "w13", "w2"})
+        pf_plan_q(m, P + w);
+    }
+    pf_plan_q(m, "head");
   }
   void plan_verify() {
       for (int l = 0; l < m.L; ++l) {
