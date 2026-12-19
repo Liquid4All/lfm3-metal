@@ -176,7 +176,11 @@ struct Engine {
   std::deque<Range> pfq;
   std::vector<PlanRange> decode_pf_plan, verify_pf_plan;
   bool pf_on = false;
+#if TARGET_OS_IPHONE
+  size_t pf_budget[5] = {};  // iPhone 17 Pro and 18 Pro: DFlash2 is about 4% faster with no prefetch
+#else
   size_t pf_budget[5] = {1u << 20, 6u << 20, 2u << 20, 0, 0};  // bytes: norm, attention, merge, rope, conv (measured)
+#endif
   static PlanRange make_pf_range(const Model& mm, const std::string& w) {
     return {w, mm.toff.at(w), size_t((kdim_n(mm, w) + 31) / 32) * (kdim(mm, w) / 64) * 1152};
   }
@@ -1040,7 +1044,11 @@ static lfm_stats generate(Engine& eng, const std::vector<int>& prompt, int n, in
       while (queued.size() < 2u) queued.push_back(eng.cycle(c_known + eng.vrows() * int(queued.size())));  // an anchor moves at most vrows()
       id<MTLCommandBuffer> cb = queued.front();
       queued.pop_front();
+#if TARGET_OS_IPHONE
+      [cb waitUntilCompleted];  // a spinning core takes power from the phone's GPU: up to 3% slower and 4 C hotter
+#else
       while (cb.status < MTLCommandBufferStatusCompleted) {}  // spin: a blocking wait wakes up late
+#endif
       check(cb);
       gpu += cb.GPUEndTime - cb.GPUStartTime;
       for (; printed < sw[ST_DONE]; ++printed) emit(tok[P + printed]);
