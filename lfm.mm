@@ -463,7 +463,7 @@ struct Engine {
         go(e, MTLSizeMake(N / (qv_r * qv_s), 1, 1), MTLSizeMake(32 * qv_s, 1, 1));
       }
     } else if (M <= 16) {
-      const bool wd = N > 8192;
+      const bool wd = N >= 6144;
       set(e, (std::string("qgemm_vk") + (wd ? "_wide" : "") + epi).c_str(), {{in, in_off}, {mm.wt, mm.toff.at(w)}, {mm.st, mm.soff.at(w)}, {out, out_off}}, d);
       if (!strcmp(epi, "_conv")) {  // DFlash2: the base kernel and the conv'd input (buffers 5, 7)
         if (wd) die("_conv: the narrow verify GEMM only");
