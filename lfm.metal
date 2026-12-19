@@ -69,6 +69,14 @@ inline float tg_sum(float v, threadgroup float* red, uint sg, uint lane, uint ns
   return s;
 }
 
+// Fast threadgroup sum (1 barrier, simd_sum across simdgroups); pass distinct red[] slices for consecutive calls.
+inline float tg_sum_fast(float v, threadgroup float* red, uint sg, uint lane, uint nsg) {
+  v = simd_sum(v);
+  if (lane == 0) red[sg] = v;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  return simd_sum(lane < nsg ? red[lane] : 0.0f);
+}
+
 // ---------------------------------------------------------------- embedding, norms
 
 // h[H] = E[tokens[pos0]] (fp16 embedding row, to the fp32 residual)
@@ -85,61 +93,78 @@ kernel void embed_rows(device const int* rows [[buffer(0)]], device const half* 
   if (g.x < p.H && r >= 0 && r < int(p.M)) h[size_t(r) * p.H + g.x] = float(feat[size_t(g.y) * p.H + g.x]);
 }
 
-// x = rmsnorm(h) * w. One threadgroup, 256 threads x 8 values.
+// x = rmsnorm(h) * w. One threadgroup, 256 threads x 2 float4/half4 vectors.
 template <typename T>
 kernel void rmsnorm(device const T* h [[buffer(0)]], device const half* w [[buffer(1)]], device half* x [[buffer(2)]],
                     constant Dims& p [[buffer(3)]], uint m [[threadgroup_position_in_grid]], uint t [[thread_index_in_threadgroup]],
                     uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
-  threadgroup float red[32];
-  h += m * p.H, x += m * p.H;
-  float v[8], ss = 0;
-  for (uint j = 0; j < 8; ++j) v[j] = h[t + 256 * j], ss += v[j] * v[j];
-  const float inv = rsqrt(tg_sum(ss, red, sg, lane, 8) / p.H + p.eps);
-  for (uint j = 0; j < 8; ++j) x[t + 256 * j] = half(v[j] * inv * float(w[t + 256 * j]));
+  threadgroup float red[8];
+  using V4 = vec<T, 4>;
+  device const V4* h4 = (device const V4*)(h + m * p.H);
+  device const half4* w4 = (device const half4*)w;
+  device half4* x4 = (device half4*)(x + m * p.H);
+  float4 v[2];
+  float ss = 0;
+  for (uint j = 0; j < 2; ++j) v[j] = float4(h4[t + 256 * j]), ss += dot(v[j], v[j]);
+  const float inv = rsqrt(tg_sum_fast(ss, red, sg, lane, 8) / p.H + p.eps);
+  for (uint j = 0; j < 2; ++j) x4[t + 256 * j] = half4(v[j] * inv * float4(w4[t + 256 * j]));
 }
 template [[host_name("rmsnorm")]] kernel void rmsnorm<float>(device const float*, device const half*, device half*, constant Dims&, uint, uint, uint, uint);
 template [[host_name("rmsnorm_h")]] kernel void rmsnorm<half>(device const half*, device const half*, device half*, constant Dims&, uint, uint, uint, uint);
 
 // Sandwich residual: h += rmsnorm(o) * w_post; x = rmsnorm(h) * w_next.
-// One threadgroup per row, RN threads x (H / RN) values. Dims.tapN: the new residual also goes to tap [M][tapN] at
-// column tapK.
+// One threadgroup per row, RN threads x vectorized loads (half4/float4 for RN<=512, half2/float2 for RN=1024).
+// Dims.tapN: the new residual also goes to tap [M][tapN] at column tapK.
 template <uint RN>
 kernel void residual_norm(device const half* o [[buffer(0)]], device float* h [[buffer(1)]], device const half* w_post [[buffer(2)]],
                           device const half* w_next [[buffer(3)]], device half* x [[buffer(4)]], constant Dims& p [[buffer(5)]],
                           device half* tap [[buffer(6)]], device float* xnorm [[buffer(7)]], PF_PARAM,
                           uint m [[threadgroup_position_in_grid]], uint t [[thread_index_in_threadgroup]],
                           uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
-  constexpr uint NV = 2048 / RN;
+  constexpr uint VW = (2048 / RN) >= 4 ? 4 : 2;
+  constexpr uint NV = 2048 / (RN * VW), NSG = RN / 32;
+  using HV = vec<half, VW>;
+  using FV = vec<float, VW>;
   if (m >= p.M) { prefetch(pf, p, m - p.M, t, RN, x); return; }
-  threadgroup float red[32];
-  o += m * p.H, h += m * p.H, x += m * p.H;
-  float ov[NV], hv[NV], ss = 0;
-  for (uint j = 0; j < NV; ++j) ov[j] = o[t + RN * j], ss += ov[j] * ov[j];
-  const float inv_o = rsqrt(tg_sum(ss, red, sg, lane, RN / 32) / p.H + p.eps);
+  threadgroup float red[3 * NSG];
+  device const HV* ovp = (device const HV*)(o + m * p.H);
+  device FV* hvp = (device FV*)(h + m * p.H);
+  device const HV* wpp = (device const HV*)w_post;
+  device const HV* wnp = (device const HV*)w_next;
+  device HV* xvp = (device HV*)(x + m * p.H);
+  device HV* tapp = p.tapN ? (device HV*)(tap + size_t(m) * p.tapN + p.tapK) : nullptr;
+  FV ov[NV], hv[NV];
+  float ss = 0;
+  for (uint j = 0; j < NV; ++j) ov[j] = FV(ovp[t + RN * j]), ss += dot(ov[j], ov[j]);
+  const float inv_o = rsqrt(tg_sum_fast(ss, red, sg, lane, NSG) / p.H + p.eps);
   float sh = 0;
   for (uint j = 0; j < NV; ++j) {
     const uint i = t + RN * j;
-    hv[j] = h[i] + ov[j] * inv_o * float(w_post[i]);
-    h[i] = hv[j];
-    sh += hv[j] * hv[j];
-    if (p.tapN) tap[size_t(m) * p.tapN + p.tapK + i] = half(hv[j]);
+    hv[j] = hvp[i] + ov[j] * inv_o * FV(wpp[i]);
+    hvp[i] = hv[j];
+    sh += dot(hv[j], hv[j]);
+    if (p.tapN) tapp[i] = HV(hv[j]);
   }
-  const float inv_h = rsqrt(tg_sum(sh, red, sg, lane, RN / 32) / p.H + p.eps);
-  float sx = 0;
+  const float inv_h = rsqrt(tg_sum_fast(sh, red + NSG, sg, lane, NSG) / p.H + p.eps);
+  HV xv[NV];
   for (uint j = 0; j < NV; ++j) {
-    const half xv = half(hv[j] * inv_h * float(w_next[t + RN * j]));
-    x[t + RN * j] = xv;
-    sx += float(xv) * float(xv);
+    xv[j] = HV(hv[j] * inv_h * FV(wnp[t + RN * j]));
+    xvp[t + RN * j] = xv[j];
   }
   if (p.xn) {  // ||x||, for the head's bounds
-    sx = tg_sum(sx, red, sg, lane, RN / 32);
+    float sx = 0;
+    for (uint j = 0; j < NV; ++j) {
+      const FV xf = FV(xv[j]);
+      sx += dot(xf, xf);
+    }
+    sx = tg_sum_fast(sx, red + 2 * NSG, sg, lane, NSG);
     if (t == 0) xnorm[m] = sqrt(sx);
   }
 }
 #define RESNORM(rn) template [[host_name("residual_norm_" #rn)]] kernel void residual_norm<rn>(device const half*, device float*, \
     device const half*, device const half*, device half*, constant Dims&, device half*, device float*, device const uint4*, uint, uint, \
     uint, uint);
-RESNORM(256) RESNORM(1024)
+RESNORM(256) RESNORM(512) RESNORM(1024)
 
 // ---------------------------------------------------------------- int4 weights, repacked
 // At load, every int4 matrix is repacked (repack_q4) into the engine's own buffer: per row and
@@ -1259,20 +1284,28 @@ kernel void add_conv_norm(device const half* o [[buffer(0)]], device float* h [[
                           uint t [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]],
                           uint lane [[thread_index_in_simdgroup]]) {
   if (m >= p.M) { prefetch(pf, p, m - p.M, t, 256, x); return; }
-  threadgroup float red[32];
+  threadgroup float red[8];
   const uint NG = p.H / CG;
   device const half* k = kc + m * 4 * NG;
-  float hv[8], sh = 0;
-  for (uint j = 0; j < 8; ++j) {
-    const uint i = t + 256 * j, grp = i / CG;
-    float v = (float(base[i]) + float(k[kc_at(grp, 1, 0)])) * float(o[m * p.H + i]);
-    if (m > 0) v += (float(base[p.H + i]) + float(k[kc_at(grp, 1, 1)])) * float(o[(m - 1) * p.H + i]);
-    hv[j] = h[m * p.H + i] + v;
-    h[m * p.H + i] = hv[j];
-    sh += hv[j] * hv[j];
+  device const half4* o0 = (device const half4*)(o + m * p.H);
+  device const half4* o1 = m > 0 ? (device const half4*)(o + (m - 1) * p.H) : nullptr;
+  device float4* h4 = (device float4*)(h + m * p.H);
+  device const half4* b0 = (device const half4*)base;
+  device const half4* b1 = (device const half4*)(base + p.H);
+  device const half4* wn4 = (device const half4*)w_next;
+  device half4* x4 = (device half4*)(x + m * p.H);
+  float4 hv[2];
+  float sh = 0;
+  for (uint j = 0; j < 2; ++j) {
+    const uint idx = t + 256 * j, grp = (idx * 4) / CG;
+    float4 v = (float4(b0[idx]) + float(k[kc_at(grp, 1, 0)])) * float4(o0[idx]);
+    if (m > 0) v += (float4(b1[idx]) + float(k[kc_at(grp, 1, 1)])) * float4(o1[idx]);
+    hv[j] = h4[idx] + v;
+    h4[idx] = hv[j];
+    sh += dot(hv[j], hv[j]);
   }
-  const float inv = rsqrt(tg_sum(sh, red, sg, lane, 8) / p.H + p.eps);
-  for (uint j = 0; j < 8; ++j) x[m * p.H + t + 256 * j] = half(hv[j] * inv * float(w_next[t + 256 * j]));
+  const float inv = rsqrt(tg_sum_fast(sh, red, sg, lane, 8) / p.H + p.eps);
+  for (uint j = 0; j < 2; ++j) x4[t + 256 * j] = half4(hv[j] * inv * float4(wn4[t + 256 * j]));
 }
 
 // Selector, step 1: per block row k = 1 .. M - 1 (threadgroup k - 1) the SK = 16 likeliest draft-vocabulary rows of

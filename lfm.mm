@@ -135,7 +135,7 @@ struct Engine {
   int qv_r = 2, qv_s = 4;      // decode matvec: rows per simdgroup, simdgroups per threadgroup
   int qk_r = 2, qk_s = 8;      // decode matvec, N <= 2048: split K (rows per threadgroup, simdgroups)
   int split_keys = 64;         // decode attention: keys per split
-  int res_n = 1024;            // threads of a decode residual_norm (prefill rows: 256)
+  int res_n = 256;             // threads of a decode residual_norm (prefill rows: 256)
   int vres_n = 1024;           // threads of a verify residual_norm row
   int vk_s[2] = {8, 4}, vk_n[2] = {2, 2}, vk_t[2] = {32, 32};  // verify GEMM (M <= 16), [narrow, wide (N > 8192)]: simdgroups
                                                              // splitting K, groups per call, column tiles per threadgroup
