@@ -71,8 +71,8 @@ struct Model {
   id<MTLBuffer> buf;
   id<MTLBuffer> wq;                 // the int4 codes, repacked (repack_q4)
   std::map<std::string, size_t> qoff;
-  id<MTLBuffer> wt, st;             // tile-major codes and scales for the tensor-unit GEMMs (repack_tile)
-  std::map<std::string, size_t> toff, soff;
+  id<MTLBuffer> wt;                 // tile-major codes + interleaved scales for tensor-unit GEMMs (repack_tile)
+  std::map<std::string, size_t> toff;
   int H, L, Hq, Hkv, D, I, V, window, group;
   float eps;
   std::string types;  // per layer: c = conv, f = full attention, s = sliding attention
@@ -137,7 +137,7 @@ struct Engine {
   int split_keys = 64;         // decode attention: keys per split
   int res_n = 256;             // threads of a decode residual_norm (prefill rows: 256)
   int vres_n = 1024;           // threads of a verify residual_norm row
-  int vk_s[2] = {8, 4}, vk_n[2] = {2, 2}, vk_t[2] = {32, 32};  // verify GEMM (M <= 16), [narrow, wide (N > 8192)]: simdgroups
+  int vk_s[2] = {8, 4}, vk_n[2] = {2, 2}, vk_t[2] = {32, 32};  // verify GEMM (M <= 16), [narrow, wide (N >= 6144)]: simdgroups
                                                              // splitting K, groups per call, column tiles per threadgroup
   int head32_s = 4;            // a verify's head of 17 .. 32 rows (32-row tiles, 2 groups per call): simdgroups along K
   int pm_s[4] = {8, 4, 4, 4};  // short-prompt GEMM: simdgroups splitting K for [32-row, wide 32-row, 64-row, wide 64-row] tiles
@@ -147,22 +147,28 @@ struct Engine {
   // attention, its merge) take a byte budget from the front with extra threadgroups that read it into the
   // system cache; a matmul drops its own range.
   struct Range { std::string w; id<MTLBuffer> b; size_t off, len; };
+  struct PlanRange { std::string w; size_t off, len; };
   std::deque<Range> pfq;
+  std::vector<PlanRange> decode_pf_plan, verify_pf_plan;
   bool pf_on = false;
   size_t pf_budget[5] = {1u << 20, 6u << 20, 2u << 20, 0, 0};  // bytes: norm, attention, merge, rope, conv (measured)
-  void pf_plan(const Model& mm, const std::string& w) {
-    pfq.push_back({w, mm.wt, mm.toff.at(w), size_t((kdim_n(mm, w) + 31) / 32) * (kdim(mm, w) / 64) * 1152});
+  static PlanRange make_pf_range(const Model& mm, const std::string& w) {
+    return {w, mm.toff.at(w), size_t((kdim_n(mm, w) + 31) / 32) * (kdim(mm, w) / 64) * 1152};
   }
-  void pf_plan_q(const Model& mm, const std::string& w) {
-    pfq.push_back({w, mm.wq, mm.qoff.at(w), mm.bytes.at(w)});
+  static PlanRange make_pf_range_q(const Model& mm, const std::string& w) {
+    return {w, mm.qoff.at(w), mm.bytes.at(w)};
+  }
+  void pf_plan(const Model& mm, const std::string& w) {
+    const auto r = make_pf_range(mm, w);
+    pfq.push_back({r.w, mm.wt, r.off, r.len});
   }
   void pf_drop(const std::string& w) {
     while (!pfq.empty() && pfq.front().w == w) pfq.pop_front();
   }
   // Up to the budget's bytes from the front into d (pfN, pfT: threadgroups for chunks of `chunk` bytes;
   // `per`: round pfT up to a multiple of it); returns the extra threadgroups. pf_bind binds the range at
-  // buffer 29 after set().
-  id<MTLBuffer> pf_b = nil;
+  // buffer 29 and dedicated sink at buffer 28 after set().
+  id<MTLBuffer> pf_b = nil, pf_sink = nil;
   size_t pf_o = 0;
   int pf_take(Dims& d, int which, size_t chunk, int per = 1) {
     d.pfN = d.pfT = 0, pf_b = nil;
@@ -176,7 +182,10 @@ struct Engine {
     return int(d.pfT);
   }
   void pf_bind(id<MTLComputeCommandEncoder> e) {
-    if (pf_b) [e setBuffer:pf_b offset:pf_o atIndex:29];
+    if (pf_b) {
+      [e setBuffer:pf_b offset:pf_o atIndex:29];
+      [e setBuffer:pf_sink offset:0 atIndex:28];
+    }
   }
   int conv_tg = 128;  // verify short conv: threads per threadgroup
   int vsplit = 32;    // verify / draft attention: keys per split
@@ -221,7 +230,7 @@ struct Engine {
     hmode_rows = rows;
   }
   static constexpr int SK = 64;  // the largest top-k (SMP_K in lfm.metal)
-  id<MTLBuffer> sdp, sdt, spart, cand, ccnt, lo32;  // each row's distribution (probabilities, tokens); the chunks' top-k
+  id<MTLBuffer> sdp, sdt, cand, ccnt, lo32;  // each row's distribution (probabilities, tokens); candidates & screen seeds
   int head_pos0 = 0;  // the forward's pos0 (a verify's sampling head: the penalty's history)
   float s_temp = 0, s_pen = 1;
   int s_top_k = 50;
@@ -271,7 +280,7 @@ struct Engine {
     if (m.group != 32 || m.cfg["format"] != "int4" || m.q4("embed") || !m.q4("L0.w13") || m.off.count("L0.w13.biases") || !m.q4("head") ||
         !m.off.count("head.err"))
       die("this engine runs the QAD Q4_0 target (symmetric int4, groups of 32, fp16 embedding, the int4 head screen)");
-    if (m.D != 128 || m.Hq != 4 * m.Hkv || m.H != 2048) die("unsupported model shape");
+    if (m.D != 128 || m.Hq != 4 * m.Hkv || m.H != 2048 || m.V < 1 || m.V > 131072) die("unsupported model shape");
     MTLCompileOptions* opts = [MTLCompileOptions new];
     opts.languageVersion = MTLLanguageVersion4_0;
     id<MTLLibrary> lib = [dev newLibraryWithSource:src options:opts error:&err];
@@ -293,7 +302,7 @@ struct Engine {
       pipeline(lib, std::string("qgemm_vk_m64_wide") + epi, "qgemm_vk_" + std::to_string(pm_s[3]) + "_2_m64" + epi);
     }
     pipeline(lib, "hgemm_vk_f32", "hgemm_vk_16_32_32_f32");  // a sampled verify's lm_head (the fp16 embedding), float logits
-    // Verify GEMM (M <= 16): split K, 8 simdgroups x 2 groups (narrow), 4 x 2 (N > 8192); the head's with head_lo's work
+    // Verify GEMM (M <= 16): split K, 8 simdgroups x 2 groups (narrow), 4 x 2 (N >= 6144); the head's with head_lo's work
     pipeline(lib, "qgemm_vk_conv", "qgemm_vk_8_2_32_conv");  // DFlash2's conv projection (+ the input-side conv)
     pipeline(lib, "qgemm_vk_lmsel", "qgemm_vk_4_2_32_lmsel");  // DFlash2 fused lm_head + sel_h
     pipeline(lib, "qgemm_vk_wide_head", "qgemm_vk_" + std::to_string(vk_s[1]) + "_" + std::to_string(vk_n[1]) + "_" + std::to_string(vk_t[1]) + "_head");
@@ -329,10 +338,20 @@ struct Engine {
     vout = alloc(VMAX * 4), st = alloc(64 * 4), tr = alloc(3 * VMAX * 4);
     hmode = alloc(32 * 4), cest = alloc(VMAX * 4);
     cand = alloc(size_t(VMAX) * 131072 * 8), ccnt = alloc(VMAX * 4), lo32 = alloc(size_t(VMAX) * (m.V / 32 + 1) * 16);  // (CAPC in lfm.metal)
-    sdp = alloc(VMAX * SK * 4), sdt = alloc(VMAX * SK * 4), spart = alloc(size_t(VMAX) * ((m.V + 1023) / 1024) * SK * 8);
+    pf_sink = alloc(4);
+    sdp = alloc(VMAX * SK * 4), sdt = alloc(VMAX * SK * 4);
     int* ct = (int*)tr.contents;
     for (int r = 0; r < VMAX && !draft; ++r) ct[r] = r - 1, ct[TR_DEPTH + r] = r, ct[TR_ANC + r] = int((2u << r) - 1);
     repack(m);
+    for (int l = 0; l < m.L; ++l) {
+      const std::string P = "L" + std::to_string(l) + ".";
+      for (const char* w : m.types[l] == 'c' ? std::initializer_list<const char*>{"in_proj", "out_proj", "w13", "w2"}
+                                             : std::initializer_list<const char*>{"qkvg", "o_proj", "w13", "w2"}) {
+        decode_pf_plan.push_back(make_pf_range_q(m, P + w));
+        verify_pf_plan.push_back(make_pf_range(m, P + w));
+      }
+    }
+    decode_pf_plan.push_back(make_pf_range_q(m, "head"));
     if (draft) {
       dm = load(dev, draft);
       if (dm.cfg["kind"] != "draft" || dm.cfg["arch"] != "dflash2" || dm.H != m.H || dm.V != m.V || dm.D != 128 || dm.group != 32 ||
@@ -343,8 +362,8 @@ struct Engine {
       DV = dm.cfg.count("draft_vocab") ? dm.i("draft_vocab") : m.V;
       std::stringstream ss(dm.cfg["taps"]);
       for (std::string t; std::getline(ss, t, ',');) taps.push_back(std::stoi(t));
-      if (block > 16 || taps.size() != 5 || dm.Hq != 4 * dm.Hkv) die("unsupported drafter shape");
-      if (DV > 131072) die("a draft vocabulary of up to 131072 rows (df2_top)");
+      if (block < 2 || block > 16 || taps.size() != 5 || dm.Hq != 4 * dm.Hkv) die("unsupported drafter shape");
+      if (DV < 16 || DV > 131072) die("a draft vocabulary of 16 .. 131072 rows (df2_top)");
       tap = alloc(R * taps.size() * m.H * 2), dtok = alloc(VMAX * 4);
       dK = alloc(size_t(dm.L) * dm.Hkv * Lmax * dm.D * 2), dV = alloc(size_t(dm.L) * dm.Hkv * Lmax * dm.D * 2);
       dqn = alloc(size_t(dm.L) * dm.D * 2), dkn = alloc(size_t(dm.L) * dm.D * 2);
@@ -401,12 +420,11 @@ struct Engine {
       if (ng % 2) die("repack_tile requires even group count: " + name);
       const uint32_t N = uint32_t(groups / ng), tiles = (N + 31) / 32;
       nk[name] = {N, ng};
-      mm.toff[name] = tw, mm.soff[name] = 0;
+      mm.toff[name] = tw;
       tw += size_t(tiles) * (ng / 2) * 1152;
     }
     mm.wt = [dev newBufferWithLength:tw options:MTLResourceStorageModePrivate];
-    mm.st = [dev newBufferWithLength:16 options:MTLResourceStorageModePrivate];  // dummy (scales interleaved in wt)
-    if (!mm.wt || !mm.st) die("out of memory");
+    if (!mm.wt) die("out of memory");
     [e setComputePipelineState:k["repack_tile"]];
     for (auto& [name, o] : mm.qoff) {
       const uint32_t v[2] = {nk[name].first, nk[name].second};
@@ -463,18 +481,17 @@ struct Engine {
         go(e, MTLSizeMake(N / (qv_r * qv_s), 1, 1), MTLSizeMake(32 * qv_s, 1, 1));
       }
     } else if (M <= 16) {
-      const bool wd = N >= 6144;
-      set(e, (std::string("qgemm_vk") + (wd ? "_wide" : "") + epi).c_str(), {{in, in_off}, {mm.wt, mm.toff.at(w)}, {mm.st, mm.soff.at(w)}, {out, out_off}}, d);
-      if (!strcmp(epi, "_conv")) {  // DFlash2: the base kernel and the conv'd input (buffers 5, 7)
-        if (wd) die("_conv: the narrow verify GEMM only");
-        [e setBuffer:dm.buf offset:conv_base atIndex:5];
-        [e setBuffer:dxc offset:0 atIndex:7];
+      const bool wd = N >= 6144 && strcmp(epi, "_conv");
+      set(e, (std::string("qgemm_vk") + (wd ? "_wide" : "") + epi).c_str(), {{in, in_off}, {mm.wt, mm.toff.at(w)}, {out, out_off}}, d);
+      if (!strcmp(epi, "_conv")) {  // DFlash2: the base kernel and the conv'd input (buffers 4, 6)
+        [e setBuffer:dm.buf offset:conv_base atIndex:4];
+        [e setBuffer:dxc offset:0 atIndex:6];
       }
       go(e, MTLSizeMake(1, (N + vk_t[wd] - 1) / vk_t[wd], 1), MTLSizeMake(32 * vk_s[wd], 1, 1));
     } else if (M <= pm_max && (strcmp(epi, "_f32") || (f32w && M <= 32))) {  // a short prompt: split-K tiles of 32 or 64 rows
       const bool wd = N > 8192;
       const int tm = M <= pm_t32 || f32w ? 32 : 64;
-      set(e, ("qgemm_vk_m" + std::to_string(tm) + (wd ? "_wide" : "") + epi).c_str(), {{in, in_off}, {mm.wt, mm.toff.at(w)}, {mm.st, mm.soff.at(w)}, {out, out_off}}, d);
+      set(e, ("qgemm_vk_m" + std::to_string(tm) + (wd ? "_wide" : "") + epi).c_str(), {{in, in_off}, {mm.wt, mm.toff.at(w)}, {out, out_off}}, d);
       go(e, MTLSizeMake((M + tm - 1) / tm, (N + 31) / 32, 1), MTLSizeMake(32 * (f32w ? head32_s : pm_s[(tm == 64) * 2 + wd]), 1, 1));
     } else {
       if (in_off || !strcmp(epi, "_f32")) die("prefill GEMM: no input offset or float output");
@@ -515,21 +532,10 @@ struct Engine {
     else if (!verify && M == 1) plan_decode();
   }
   void plan_decode() {
-    for (int l = 0; l < m.L; ++l) {
-      const std::string P = "L" + std::to_string(l) + ".";
-      for (const char* w : m.types[l] == 'c' ? std::initializer_list<const char*>{"in_proj", "out_proj", "w13", "w2"}
-                                             : std::initializer_list<const char*>{"qkvg", "o_proj", "w13", "w2"})
-        pf_plan_q(m, P + w);
-    }
-    pf_plan_q(m, "head");
+    for (const auto& r : decode_pf_plan) pfq.push_back({r.w, m.wq, r.off, r.len});
   }
   void plan_verify() {
-      for (int l = 0; l < m.L; ++l) {
-        const std::string P = "L" + std::to_string(l) + ".";
-        for (const char* w : m.types[l] == 'c' ? std::initializer_list<const char*>{"in_proj", "out_proj", "w13", "w2"}
-                                               : std::initializer_list<const char*>{"qkvg", "o_proj", "w13", "w2"})
-          pf_plan(m, P + w);
-      }
+    for (const auto& r : verify_pf_plan) pfq.push_back({r.w, m.wt, r.off, r.len});
   }
   // The prompt's given rows in [pos0, pos0 + M) (a picture's features: emb_rows, emb_feat) in place of the token embedding
   void embed_given(id<MTLComputeCommandEncoder> e, int M, int pos0) {
@@ -662,10 +668,10 @@ struct Engine {
       Dims ds = dims(m.V, H, head_pos0, rows);
       ds.verify = true, ds.tree = tree, ds.dyn = cyc, ds.nsplit = 32;
       pf_drop("head");
-      set(e, "qgemm_vk_wide_head", {{x, xo}, {m.wt, m.toff.at("head")}, {m.st, m.soff.at("head")}, {logits, 0}}, dv);
-      [e setBuffer:err.first offset:err.second atIndex:5];
-      [e setBuffer:xnb offset:xo / (m.H * 2) * 4 atIndex:6];
-      [e setBuffer:lo offset:0 atIndex:7];
+      set(e, "qgemm_vk_wide_head", {{x, xo}, {m.wt, m.toff.at("head")}, {logits, 0}}, dv);
+      [e setBuffer:err.first offset:err.second atIndex:4];
+      [e setBuffer:xnb offset:xo / (m.H * 2) * 4 atIndex:5];
+      [e setBuffer:lo offset:0 atIndex:6];
       go_ind(e, 0, MTLSizeMake(32 * vk_s[1], 1, 1));
       set(e, "head_seed_k", {{lo, 0}, {m.buf, m.at("embed")}, {x, xo}, {tokens, 0}, {tr, 0}, {hb, 0}, {ccnt, 0}, {cest, 0}}, ds);
       go_ind(e, 1, MTLSizeMake(256, 1, 1));
@@ -685,11 +691,11 @@ struct Engine {
     if (hf) {
       pf_drop("head");
       const bool t16 = rows <= 16;
-      set(e, t16 ? "qgemm_vk_wide_head" : "qgemm_vk_m32_wide_head", {{x, xo}, {m.wt, m.toff.at("head")}, {m.st, m.soff.at("head")}, {logits, 0}},
+      set(e, t16 ? "qgemm_vk_wide_head" : "qgemm_vk_m32_wide_head", {{x, xo}, {m.wt, m.toff.at("head")}, {logits, 0}},
           dims(m.V, H, 0, rows));
-      [e setBuffer:err.first offset:err.second atIndex:5];
-      [e setBuffer:xnb offset:xo / (m.H * 2) * 4 atIndex:6];
-      [e setBuffer:lo offset:0 atIndex:7];
+      [e setBuffer:err.first offset:err.second atIndex:4];
+      [e setBuffer:xnb offset:xo / (m.H * 2) * 4 atIndex:5];
+      [e setBuffer:lo offset:0 atIndex:6];
       go(e, MTLSizeMake(t16 ? 1 : (rows + 31) / 32, (m.V + 31) / 32, 1), MTLSizeMake(32 * (t16 ? vk_s[1] : head32_s), 1, 1));
     } else {
       matmul(e, m, "head", x, xo, logits, rows, m.V, H, "_f32");
@@ -823,7 +829,7 @@ struct Engine {
       const std::string next = l + 1 < dm.L ? "L" + std::to_string(l + 1) + ".in_norm" : "final_norm";
       conv_out_norm(P + "mconv", next);
     }
-    // the drafter's lm_head + selector hidden projection (adjacent in dm.wt/dm.st -> fuse into one dispatch)
+    // the drafter's lm_head + selector hidden projection (adjacent in dm.wt -> fuse into one dispatch)
     const int R = dm.i("sel_rank");
     const size_t lm_tiles = size_t(DV) / 32, ng_h = size_t(H) / 32;
     const bool fuse_lm_sel = B <= 16 && (DV % 32 == 0) &&
@@ -832,8 +838,8 @@ struct Engine {
       pf_drop("lm_head");
       Dims dl = dims(DV + R, H, 0, B);
       dl.tapN = DV;
-      set(e, "qgemm_vk_lmsel", {{x, 0}, {dm.wt, dm.toff.at("lm_head")}, {dm.st, dm.soff.at("lm_head")}, {dlogits, 0}}, dl);
-      [e setBuffer:dhp offset:0 atIndex:7];
+      set(e, "qgemm_vk_lmsel", {{x, 0}, {dm.wt, dm.toff.at("lm_head")}, {dlogits, 0}}, dl);
+      [e setBuffer:dhp offset:0 atIndex:6];
       go(e, MTLSizeMake(1, (DV + R + 31) / 32, 1), MTLSizeMake(32 * 4, 1, 1));
     } else {
       matmul(e, dm, "lm_head", x, 0, dlogits, B, DV, H, "_f32");
