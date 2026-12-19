@@ -972,6 +972,9 @@ kernel void qgemm_vk(device const half* X [[buffer(0)]], device const uint4* W [
     if (EPI == 2) {
       const float w = simd_shuffle_down(v, 1);  // (c, c + 1) are neighbouring lanes
       if (c % 2 == 0) ((device half*)Y)[size_t(r) * (N / 2) + (n0 + c) / 2] = half(v * sigmoid(v) * w);
+    } else if (EPI == 5) {  // fused drafter lm_head (cols < tapN -> fp32 Y) + sel_h (cols >= tapN -> fp16 lo)
+      if (n0 + c < p.tapN) ((device float*)Y)[size_t(r) * p.tapN + n0 + c] = v;
+      else ((device half*)lo)[size_t(r) * (N - p.tapN) + (n0 + c - p.tapN)] = half(v);
     } else if (EPI == 1) ((device float*)Y)[size_t(r) * N + n0 + c] = v;
     else ((device half*)Y)[size_t(r) * N + n0 + c] = half(v);
   }
@@ -1054,6 +1057,7 @@ HGEMMVK1(16, 32, 32, 1, "_f32")  // a sampled verify's full head: the fp16 embed
 #define QGEMMVK(sgk, ngc, tn) QGEMMVK1(sgk, ngc, tn, 0, "") QGEMMVK1(sgk, ngc, tn, 1, "_f32") QGEMMVK1(sgk, ngc, tn, 2, "_swiglu")
 QGEMMVK(8, 2, 32) QGEMMVK(4, 2, 32) QGEMMVK1(4, 2, 32, 3, "_head")                   // a verify (the head: N > 8192)
 QGEMMVK1(8, 2, 32, 4, "_conv")                                                        // DFlash2 conv projection + input-side conv
+QGEMMVK1(4, 2, 32, 5, "_lmsel")                                                       // DFlash2 fused lm_head + sel_h
 QGEMMVKM2(8, 2, 32) QGEMMVKM2(4, 2, 32) QGEMMVKM2(4, 2, 64)                           // a short prompt
 QGEMMVKM(4, 2, 32, 1, "_f32") QGEMMVKM(4, 2, 32, 3, "_head")                         // a verify of 17 .. 32 rows: the head
 
@@ -1244,6 +1248,7 @@ inline float rope_il(float xv, threadgroup float* buf, uint d, uint pos, float t
 kernel void draft_ctx_kv(device const half* kv [[buffer(0)]], device const half* kn [[buffer(1)]], device half* Kc [[buffer(2)]],
                          device half* Vc [[buffer(3)]], constant Dims& p [[buffer(4)]], ST_PARAM, uint2 g [[threadgroup_position_in_grid]],
                          uint d [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+  if (p.dyn == 2 && g.x >= uint(st[ST_KEPT])) return;
   threadgroup float red[32], buf[AD];
   const uint m = g.x, l = g.y / (2 * p.Hkv), hh = g.y % (2 * p.Hkv), pos = pos0_of(p, st) + m, L = p.N;
   device const half* row = kv + (size_t(m) * L + l) * 2 * p.Hkv * AD;

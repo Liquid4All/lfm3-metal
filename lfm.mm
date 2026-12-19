@@ -292,6 +292,7 @@ struct Engine {
     pipeline(lib, "hgemm_vk_f32", "hgemm_vk_16_32_32_f32");  // a sampled verify's lm_head (the fp16 embedding), float logits
     // Verify GEMM (M <= 16): split K, 8 simdgroups x 2 groups (narrow), 4 x 2 (N > 8192); the head's with head_lo's work
     pipeline(lib, "qgemm_vk_conv", "qgemm_vk_8_2_32_conv");  // DFlash2's conv projection (+ the input-side conv)
+    pipeline(lib, "qgemm_vk_lmsel", "qgemm_vk_4_2_32_lmsel");  // DFlash2 fused lm_head + sel_h
     pipeline(lib, "qgemm_vk_wide_head", "qgemm_vk_" + std::to_string(vk_s[1]) + "_" + std::to_string(vk_n[1]) + "_" + std::to_string(vk_t[1]) + "_head");
     for (const char* epi : {"", "_swiglu", "_f32"})
       for (int wd : {0, 1})
@@ -809,10 +810,23 @@ struct Engine {
       const std::string next = l + 1 < dm.L ? "L" + std::to_string(l + 1) + ".in_norm" : "final_norm";
       conv_out_norm(P + "mconv", next);
     }
-    matmul(e, dm, "lm_head", x, 0, dlogits, B, DV, H, "_f32");
-    // the selector: top-16 per block row, the 16 x 16 transition lattice, the best-first tree on it
+    // the drafter's lm_head + selector hidden projection (adjacent in dm.wt/dm.st -> fuse into one dispatch)
     const int R = dm.i("sel_rank");
-    matmul(e, dm, "sel_h", x, 0, dhp, B, R, H);
+    const size_t lm_tiles = size_t(DV) / 32, ng_h = size_t(H) / 32;
+    const bool fuse_lm_sel = B <= 16 && (DV % 32 == 0) &&
+        dm.toff.at("sel_h") == dm.toff.at("lm_head") + lm_tiles * ng_h * 512 &&
+        dm.soff.at("sel_h") == dm.soff.at("lm_head") + lm_tiles * ng_h * 64;
+    if (fuse_lm_sel) {
+      pf_drop("lm_head");
+      Dims dl = dims(DV + R, H, 0, B);
+      dl.tapN = DV;
+      set(e, "qgemm_vk_lmsel", {{x, 0}, {dm.wt, dm.toff.at("lm_head")}, {dm.st, dm.soff.at("lm_head")}, {dlogits, 0}}, dl);
+      [e setBuffer:dhp offset:0 atIndex:7];
+      go(e, MTLSizeMake(1, (DV + R + 31) / 32, 1), MTLSizeMake(32 * 4, 1, 1));
+    } else {
+      matmul(e, dm, "lm_head", x, 0, dlogits, B, DV, H, "_f32");
+      matmul(e, dm, "sel_h", x, 0, dhp, B, R, H);
+    }
     pfq.clear();
     if (pf_on) plan_verify();
     Dims d = dd(B, c, 1);
