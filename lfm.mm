@@ -212,7 +212,7 @@ struct Engine {
   int hmode_rows = 0;
   void head_mode_reset(int rows) {  // (nothing queued) the screen first, the counters zero
     const uint32_t tiles = (m.V + 31) / 32, f = 0, s = 1;
-    const uint32_t g[15] = {s, s * tiles, s, s * rows, s, s, s * uint32_t((m.V + HC - 1) / HC), s * rows, s, f, f * tiles, f, f * rows, f, f};
+    const uint32_t g[15] = {s, s * tiles, s, s * rows, s, s, s * uint32_t((m.V + HC - 1) / HC), s, s, f, f * tiles, f, f * rows, f, f};
     memset(hmode.contents, 0, hmode.length);
     memcpy(hmode.contents, g, sizeof g);
     hmode_rows = rows;
@@ -304,7 +304,7 @@ struct Engine {
                              "short_conv_verify", "conv_commit", "short_conv_prefill", "conv_state", "qk_rope", "attn_dec", "attn_merge",
                              "attn_prefill", "attn_verify_sg", "attn_verify_sg8", "attn_merge_v", "kv_move", "tap_move",
                              "argmax_final", "head_lo", "head_bound", "head_rescore", "draft_ctx_kv", "draft_rope",
-                             "add_conv_norm", "df2_top", "df2_select", "spec_accept", "head_seed_k", "head_rescore_k", "head_full_k", "head_mode", "topk_list", "sample_rows"})
+                             "add_conv_norm", "df2_top", "df2_select", "spec_accept", "head_seed_k", "head_rescore_k", "head_full_k", "topk_list"})
       pipeline(lib, name, name);
     Lmax = ctx + 64;  // keys are read in blocks of up to 32 past the last position
     QKVG = m.Hq * m.D + 2 * m.Hkv * m.D + m.Hq;
@@ -629,21 +629,17 @@ struct Engine {
     const int H = m.H, nch = (m.V + HC - 1) / HC;
     Dims d = dims(m.V, H, pos, rows);
     d.verify = verify;
-    auto sample = [&] {  // the candidates' top SMP_K with the penalty, then each row's distribution (not a verify: a draw)
+    auto sample = [&](bool update_hm) {  // fused topk_list + sample_rows (+ head_mode when update_hm)
       Dims ds = dims(m.V, H, verify ? head_pos0 : pos + 1, rows);
-      ds.verify = verify, ds.tree = verify && tree, ds.dyn = cyc && verify, ds.nsplit = 32;
-      set(e, "topk_list", {{cand, 0}, {ccnt, 0}, {spart, 0}, {m.buf, m.at("embed")}, {x, xo}, {tokens, 0}, {tr, 0}}, ds);
-      go(e, MTLSizeMake(rows, 1, 1), MTLSizeMake(1024, 1, 1));
-      Dims dsr = dims(m.V, 0, verify ? 0 : pos + 1, rows);
-      dsr.verify = verify;
-      set(e, "sample_rows", {{spart, 0}, {sdp, 0}, {sdt, 0}, {tokens, verify ? 0 : size_t(pos + 1) * 4}}, dsr);
-      go(e, MTLSizeMake(rows, 1, 1), MTLSizeMake(128, 1, 1));
+      ds.verify = verify, ds.tree = verify && tree, ds.dyn = cyc && verify, ds.nsplit = 32, ds.xn = update_hm;
+      set(e, "topk_list", {{cand, 0}, {ccnt, 0}, {sdp, 0}, {m.buf, m.at("embed")}, {x, xo}, {tokens, 0}, {tr, 0}, {sdt, 0}, {cest, 0}, {hmode, 0}}, ds);
+      go(e, MTLSizeMake(rows, 1, 1), MTLSizeMake(512, 1, 1));
     };
     const std::pair<id<MTLBuffer>, size_t> err{m.buf, m.at("head.err")};
     if (sampling && verify && rows <= 16) {  // a sampled verify: both heads encoded, one of them with an empty grid
       // (hmode). The screen: its GEMM with head_lo's work, the seeds, the rows that can reach their bound rescored -
       // a bound 7 to 10 logits wide, 1k to 50k rows a row. The full head: the rows' fp16 logits in one GEMM (the
-      // embedding read once), the candidates from those. head_mode then picks the next verify's.
+      // embedding read once), the candidates from those. topk_list then picks the next verify's mode.
       if (hmode_rows != rows) {
         if (cyc) die("a sampled verify of other rows than the cycle's");
         head_mode_reset(rows);
@@ -657,21 +653,18 @@ struct Engine {
       [e setBuffer:xnb offset:xo / (m.H * 2) * 4 atIndex:6];
       [e setBuffer:lo offset:0 atIndex:7];
       go_ind(e, 0, MTLSizeMake(32 * vk_s[1], 1, 1));
-      set(e, "head_seed_k", {{lo, 0}, {m.buf, m.at("embed")}, {x, xo}, {tokens, 0}, {tr, 0}, {hb, 0}, {ccnt, 0}}, ds);
-      go_ind(e, 1, MTLSizeMake(1024, 1, 1));
+      set(e, "head_seed_k", {{lo, 0}, {m.buf, m.at("embed")}, {x, xo}, {tokens, 0}, {tr, 0}, {hb, 0}, {ccnt, 0}, {cest, 0}}, ds);
+      go_ind(e, 1, MTLSizeMake(512, 1, 1));
       set(e, "head_rescore_k", {{logits, 0}, err, {hb, 0}, {m.buf, m.at("embed")}, {x, xo}}, d);
       [e setBuffer:cand offset:0 atIndex:6];
+      [e setBuffer:cest offset:0 atIndex:7];
       [e setBuffer:ccnt offset:0 atIndex:8];
       go_ind(e, 2, MTLSizeMake(HC, 1, 1));
       set(e, "hgemm_vk_f32", {{x, xo}, {m.buf, m.at("embed")}, {logits, 0}}, dv);
       go_ind(e, 3, MTLSizeMake(32 * 16, 1, 1));
       set(e, "head_full_k", {{logits, 0}, {cand, 0}, {ccnt, 0}, err, {xnb, xo / (m.H * 2) * 4}, {cest, 0}}, ds);
       go_ind(e, 4, MTLSizeMake(1024, 1, 1));
-      sample();
-      Dims dm_ = dv;  // (after the lists are read: its counts are this verify's)
-      dm_.K = 0;
-      set(e, "head_mode", {{ccnt, 0}, {cest, 0}, {hmode, 0}}, dm_);
-      go(e, MTLSizeMake(1, 1, 1), MTLSizeMake(1, 1, 1));
+      sample(true);
       return;
     }
     const bool hf = verify && rows <= VMAX;  // a verify: the GEMM's epilogue does head_lo's work (per 32 rows)
@@ -699,13 +692,14 @@ struct Engine {
       // reach it rescored into a list, its top SMP_K with the penalty (lfm.metal: head_seed_k, head_rescore_k, topk_list)
       Dims ds = dims(m.V, H, verify ? head_pos0 : pos + 1, rows);
       ds.verify = verify, ds.tree = verify && tree, ds.dyn = cyc && verify, ds.nsplit = 32;  // seeds per 32 rows
-      set(e, "head_seed_k", {{hf ? lo : lo32, 0}, {m.buf, m.at("embed")}, {x, xo}, {tokens, 0}, {tr, 0}, {hb, 0}, {ccnt, 0}}, ds);
-      go(e, MTLSizeMake(rows, 1, 1), MTLSizeMake(1024, 1, 1));
+      set(e, "head_seed_k", {{hf ? lo : lo32, 0}, {m.buf, m.at("embed")}, {x, xo}, {tokens, 0}, {tr, 0}, {hb, 0}, {ccnt, 0}, {cest, 0}}, ds);
+      go(e, MTLSizeMake(rows, 1, 1), MTLSizeMake(512, 1, 1));
       set(e, "head_rescore_k", {{logits, 0}, err, {hb, 0}, {m.buf, m.at("embed")}, {x, xo}}, d);
       [e setBuffer:cand offset:0 atIndex:6];
+      [e setBuffer:cest offset:0 atIndex:7];
       [e setBuffer:ccnt offset:0 atIndex:8];
-      go(e, MTLSizeMake(nch, rows, 1), MTLSizeMake(HC, 1, 1));
-      sample();
+      go(e, MTLSizeMake(nch, (rows + 15) / 16, 1), MTLSizeMake(HC, 1, 1));
+      sample(false);
       return;
     }
     set(e, "head_bound", {{lo, 0}, {x, xo}, {m.buf, m.at("embed")}, {hb, 0}}, db);

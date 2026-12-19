@@ -1444,341 +1444,550 @@ inline void tg_history_par(threadgroup int* hist, threadgroup uint& nh, device c
   if (t == 0) nh = min(N, na + uint(max(top + 1, 0)));
 }
 inline float penalized(float v, float pen) { return v > 0 ? v / pen : v * pen; }
+// Exact 1-pass-per-byte (4-pass, 8-barrier) radix-select helper: given hist[256] populated with counts for
+// the current byte, sg == 0 finds the unique bucket b where descending suffix sum crosses `need`, updates
+// s_bin / s_above, and clears hist[0..255] for the next pass. Caller supplies barriers before and after.
+inline void radix_step_sg0(threadgroup atomic_uint* hist, threadgroup uint& s_bin, threadgroup uint& s_above,
+                           uint need, uint sg, uint lane) {
+  if (sg != 0u) return;
+  const uint base = 255u - lane * 8u;
+  uint hv[8], lsum = 0u;
+  for (uint j = 0; j < 8u; ++j) {
+    hv[j] = atomic_load_explicit(&hist[base - j], memory_order_relaxed);
+    atomic_store_explicit(&hist[base - j], 0u, memory_order_relaxed);
+    lsum += hv[j];
+  }
+  const uint incl = simd_prefix_inclusive_sum(lsum);
+  const uint excl = incl - lsum;
+  if (excl < need && incl >= need) {
+    uint acc = excl;
+    for (uint j = 0; j < 8u; ++j) {
+      if (acc + hv[j] >= need) { s_bin = base - j; s_above = acc; break; }
+      acc += hv[j];
+    }
+  }
+}
+// Grid rows, 512 threads (16 simdgroups).
 kernel void head_seed_k(device const float4* lo [[buffer(0)]], device const half* W [[buffer(1)]], device const half* x [[buffer(2)]],
                         device const int* tokens [[buffer(3)]], device const int* tr [[buffer(4)]], device float2* hb [[buffer(5)]],
-                        device uint* ccnt [[buffer(6)]], constant Dims& p [[buffer(7)]], ST_PARAM,
+                        device uint* ccnt [[buffer(6)]], device uint* cest [[buffer(7)]], constant Dims& p [[buffer(8)]], ST_PARAM,
                         uint row [[threadgroup_position_in_grid]], uint t [[thread_index_in_threadgroup]],
                         uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
-  threadgroup uint cnt[32];
+  threadgroup atomic_uint rhist[256];
   threadgroup float ex[SMP_K];
   threadgroup int stok[SMP_K], hist[256];
-  threadgroup uint nh, ns;
+  threadgroup uint nh, ns, s_bin, s_above;
   threadgroup float s_L, s_top;
   const uint C = p.nsplit ? p.nsplit : HC, nch = (p.N + C - 1) / C;
   lo += size_t(row) * nch;
-  uint key[4];
-  for (uint j = 0; j < 4; ++j) key[j] = t + 1024 * j < nch ? fkey(lo[t + 1024 * j].y) : 0u;
-  const uint want = min(SMP_K, nch);
-  uint T = 0;
-  for (int b = 31; b >= 0; --b) {  // the largest T with at least `want` block bests >= T
-    const uint c = T | (1u << b);
-    uint n = 0;
-    for (uint j = 0; j < 4; ++j) n += key[j] >= c;
-    n = simd_sum(n);
-    if (lane == 0) cnt[sg] = n;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    uint tot = 0;
-    for (uint q = 0; q < 32; ++q) tot += cnt[q];
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (tot >= want) T = c;
+  uint key[8];
+  int tok[8];
+  uint nloc = 0u;
+  for (uint j = 0; j < 8u; ++j) {
+    const uint idx = t + 512u * j;
+    if (idx < nch) {
+      const float4 v = lo[idx];
+      key[j] = fkey(v.y);
+      tok[j] = as_type<int>(v.z);
+      ++nloc;
+    } else {
+      key[j] = 0u;
+      tok[j] = 0;
+    }
   }
-  if (t == 0) ns = 0, ccnt[row] = 0, s_L = -INFINITY, s_top = -INFINITY;
+  if (t < 256u) atomic_store_explicit(&rhist[t], 0u, memory_order_relaxed);
+  if (t == 0u) {
+    ns = 0u;
+    ccnt[row] = 0u;
+    if (row == 0u) cest[0] = 0u;
+    s_L = -INFINITY;
+    s_top = -INFINITY;
+  }
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  for (uint pass = 0; pass < 2; ++pass) {  // above T, then at T, up to SMP_K rows
-    for (uint j = 0; j < 4; ++j)
+  const uint want = min(SMP_K, nch);
+  uint T = 0u, need = want;
+  for (uint pass = 0; pass < 4u; ++pass) {
+    const uint shift = 24u - 8u * pass;
+    const uint mask = pass == 0u ? 0u : ~((1u << (shift + 8u)) - 1u);
+    for (uint j = 0; j < nloc; ++j)
+      if ((key[j] & mask) == T) atomic_fetch_add_explicit(&rhist[(key[j] >> shift) & 255u], 1u, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    radix_step_sg0(rhist, s_bin, s_above, need, sg, lane);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    T |= s_bin << shift;
+    need -= s_above;
+  }
+  for (uint pass = 0; pass < 2u; ++pass) {  // above T, then at T, up to SMP_K rows
+    for (uint j = 0; j < nloc; ++j)
       if (pass ? key[j] == T : key[j] > T) {
-        const uint i = atomic_fetch_add_explicit((threadgroup atomic_uint*)&ns, 1, memory_order_relaxed);
-        if (i < SMP_K) stok[i] = as_type<int>(lo[t + 1024 * j].z);
+        const uint i = atomic_fetch_add_explicit((threadgroup atomic_uint*)&ns, 1u, memory_order_relaxed);
+        if (i < SMP_K) stok[i] = tok[j];
       }
     threadgroup_barrier(mem_flags::mem_threadgroup);
   }
   const uint n = min(ns, SMP_K);
   device const half* xr = x + size_t(row) * p.K;
-  for (uint j = sg; j < n; j += 32) {  // their fp16 logits: a simdgroup a row
-    device const half* w = W + size_t(stok[j]) * p.K;
-    float v = 0;
-    for (uint k = lane * 8; k < p.K; k += 256) {
-      const half4 w0 = *(device const half4*)(w + k), w1 = *(device const half4*)(w + k + 4);
-      const half4 x0 = *(device const half4*)(xr + k), x1 = *(device const half4*)(xr + k + 4);
-      v += dot(float4(w0), float4(x0)) + dot(float4(w1), float4(x1));
+  for (uint c = 4u * sg; c < n; c += 64u) {  // 16 simdgroups x 4 seed rows each: 1 pass over x
+    int tk0 = stok[c], tk1 = stok[min(c + 1u, n - 1u)], tk2 = stok[min(c + 2u, n - 1u)], tk3 = stok[min(c + 3u, n - 1u)];
+    device const half* w0p = W + size_t(tk0) * p.K;
+    device const half* w1p = W + size_t(tk1) * p.K;
+    device const half* w2p = W + size_t(tk2) * p.K;
+    device const half* w3p = W + size_t(tk3) * p.K;
+    float a0 = 0, a1 = 0, a2 = 0, a3 = 0;
+    for (uint k = lane * 8u; k < p.K; k += 256u) {
+      const float4 x0 = float4(*(device const half4*)(xr + k)), x1 = float4(*(device const half4*)(xr + k + 4u));
+      a0 += dot(float4(*(device const half4*)(w0p + k)), x0) + dot(float4(*(device const half4*)(w0p + k + 4u)), x1);
+      a1 += dot(float4(*(device const half4*)(w1p + k)), x0) + dot(float4(*(device const half4*)(w1p + k + 4u)), x1);
+      a2 += dot(float4(*(device const half4*)(w2p + k)), x0) + dot(float4(*(device const half4*)(w2p + k + 4u)), x1);
+      a3 += dot(float4(*(device const half4*)(w3p + k)), x0) + dot(float4(*(device const half4*)(w3p + k + 4u)), x1);
     }
-    v = simd_sum(v);
-    if (lane == 0) ex[j] = v;
+    const float v0 = simd_sum(a0), v1 = simd_sum(a1), v2 = simd_sum(a2), v3 = simd_sum(a3);
+    if (lane == 0u) {
+      ex[c] = v0;
+      if (c + 1u < n) ex[c + 1u] = v1;
+      if (c + 2u < n) ex[c + 2u] = v2;
+      if (c + 3u < n) ex[c + 3u] = v3;
+    }
   }
   const float pen = as_type<float>(st[ST_PEN]);
   if (pen != 0) tg_history_par(hist, nh, tokens, tr, p, st, row, t);
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  if (pen != 0 && t < n) {  // a thread a seed row
+  if (pen != 0 && t < n) {
     bool h = false;
     for (uint i = 0; i < nh; ++i) h = h || hist[i] == stok[t];
     if (h) ex[t] = penalized(ex[t], pen);
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
   const uint k = min(clamp(uint(st[ST_TOPK]), 1u, SMP_K), n);
-  if (t < n) {  // the k-th largest of ex, the largest (ranks are distinct: one thread writes each)
+  if (t < n) {
     uint above = 0;
     for (uint i = 0; i < n; ++i) above += ex[i] > ex[t] || (ex[i] == ex[t] && i < t);
-    if (above == k - 1) s_L = ex[t];
-    if (above == 0) s_top = ex[t];
+    if (above == k - 1u) s_L = ex[t];
+    if (above == 0u) s_top = ex[t];
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  if (t != 0) return;
+  if (t != 0u) return;
   float L = s_L;
   const float top = s_top;
-  // Rows more than DELTA T below the top weigh at most e^-DELTA each against it: leaving them out moves the sampled
-  // distribution by at most SMP_K e^-DELTA (1.3e-7) in total variation. Top-p ranks at temperature 1 (sample_rows):
-  // then the margin is taken at T >= 1. T 0 (greedy with a penalty): only the exact maximum matters.
   const float Tc = as_type<float>(st[ST_TEMP]);
   L = max(L, top - DELTA * Tc);
   hb[row] = float2(L, lo[0].w);
 }
 
-// The top SMP_K of a row's candidates (head_rescore_k's list, exact fp16 logits) with the repetition penalty applied
-// (a history token missing from the list gets its exact logit here), sorted, as the first of the row's lists of SMP_K
-// per 1024-row chunk; the other chunks' lists start at -inf. Grid rows, 1024 threads; Dims as head_seed_k.
-// A listed candidate's value; a history token's comes through hv instead (exact and penalized): -inf here.
-inline float listed(device const float2* cand, uint i, threadgroup const int* hist, uint nh) {
-  const float2 c = cand[i];
-  const int tk = as_type<int>(c.y);
-  for (uint h = 0; h < nh; ++h)
-    if (hist[h] == tk) return -INFINITY;
-  return c.x;
+inline bool in_htab(int tk, threadgroup const atomic_int* htab) {
+  uint slot = (uint(tk) * 2654435761u) & 511u;
+  for (;;) {
+    const int v = atomic_load_explicit(&htab[slot], memory_order_relaxed);
+    if (v == tk) return true;
+    if (v == -1) return false;
+    slot = (slot + 1u) & 511u;
+  }
 }
-kernel void topk_list(device float2* cand [[buffer(0)]], device const uint* ccnt [[buffer(1)]], device float2* part [[buffer(2)]],
-                      device const half* W [[buffer(3)]], device const half* x [[buffer(4)]], device const int* tokens [[buffer(5)]],
-                      device const int* tr [[buffer(6)]], constant Dims& p [[buffer(7)]], ST_PARAM,
+
+// Fused topk_list + sample_rows (+ head_mode when p.xn == 1): takes each row's candidate list (exact fp16 logits),
+// applies the repetition penalty via O(1) TG hash lookup + batched fp16 scoring of unique history tokens, selects
+// exact top-k via 4-pass 8-bit radix select (or direct rank when <= SMP_K), computes softmax(z / T) -> dp / dt
+// (and draws tokens[p.pos0] when !p.verify). Grid rows, 512 threads (16 simdgroups).
+constant constexpr uint HM_FULL = 100000, HM_SCREEN = 60000;  // to the full head above, back to the screen below (measured)
+enum : int { HM_NFULL = 15, HM_N = 16, HM_ROWS = 17 };  // verifies with the full head, verifies; rows the screen rescores (a float sum)
+kernel void topk_list(device const float2* cand [[buffer(0)]], device const uint* ccnt [[buffer(1)]], device float* dp [[buffer(2)]],
+                      device const half* W [[buffer(3)]], device const half* x [[buffer(4)]], device int* tokens [[buffer(5)]],
+                      device const int* tr [[buffer(6)]], device int* dt [[buffer(7)]], device const uint* cest [[buffer(8)]],
+                      device uint* hm [[buffer(9)]], constant Dims& p [[buffer(10)]], ST_PARAM,
                       uint row [[threadgroup_position_in_grid]], uint t [[thread_index_in_threadgroup]],
                       uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
-  threadgroup int hist[256];
+  threadgroup int hist[256], uhist[256];
+  threadgroup atomic_int htab[512];
   threadgroup float hv[256];
-  threadgroup uint nh, cnt[32], ns;
-  threadgroup float sv[SMP_K];
-  threadgroup int si[SMP_K];
-  const uint nchunk = (p.N + 1023) / 1024, n = min(ccnt[row], CAPC);
+  threadgroup atomic_uint rhist[256], nuh_a;
+  threadgroup uint nh, ns, s_bin, s_above, sg_cnt[16];
+  threadgroup float sv[SMP_K], sv_s[SMP_K];
+  threadgroup int si[SMP_K], si_s[SMP_K];
+  const uint n = min(ccnt[row], CAPC);
   cand += size_t(row) * CAPC;
   const float pen = as_type<float>(st[ST_PEN]);
-  if (pen != 0) tg_history_par(hist, nh, tokens, tr, p, st, row, t);
-  else if (t == 0) nh = 0;
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  for (uint j = sg; j < nh; j += 32) {  // each history token once, its exact penalized logit (duplicates and listed
-    bool dup = false;                   // ones: -inf here); a simdgroup a token, summed as head_seed_k's
-    for (uint i = 0; i < j && !dup; ++i) dup = hist[i] == hist[j];
-    float a = 0;
-    if (!dup) {
-      device const half* w = W + size_t(hist[j]) * p.K;
-      device const half* xr = x + size_t(row) * p.K;
-      for (uint k = lane * 8; k < p.K; k += 256)
-        a += dot(float4(*(device const half4*)(w + k)), float4(*(device const half4*)(xr + k))) +
-             dot(float4(*(device const half4*)(w + k + 4)), float4(*(device const half4*)(xr + k + 4)));
-    }
-    a = simd_sum(a);
-    if (lane == 0) hv[j] = dup ? -INFINITY : penalized(a, pen);
-  }
-  if (nh)  // once: a listed history token's value moves to hv (-inf in the list)
-    for (uint i = t; i < n; i += 1024) cand[i].x = listed(cand, i, hist, nh);
-  threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
-  uint T = 0;
-  const uint want = min(SMP_K, n + nh);
-  for (int b = 31; b >= 0; --b) {
-    const uint c = T | (1u << b);
-    uint m = 0;
-    for (uint i = t; i < n; i += 1024) m += fkey(cand[i].x) >= c;
-    if (t < nh) m += fkey(hv[t]) >= c;
-    m = simd_sum(m);
-    if (lane == 0) cnt[sg] = m;
+  if (t < 256u) atomic_store_explicit(&rhist[t], 0u, memory_order_relaxed);
+  if (t == 0u) atomic_store_explicit(&nuh_a, 0u, memory_order_relaxed);
+  if (pen != 0) {
+    atomic_store_explicit(&htab[t], -1, memory_order_relaxed);
+    tg_history_par(hist, nh, tokens, tr, p, st, row, t);
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    uint tot = 0;
-    for (uint q = 0; q < 32; ++q) tot += cnt[q];
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (tot >= want) T = c;
-  }
-  if (t == 0) ns = 0;
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  for (uint pass = 0; pass < 2; ++pass) {
-    for (uint i = t; i < n; i += 1024) {
-      const float v = cand[i].x;
-      if (pass ? fkey(v) == T : fkey(v) > T) {
-        const uint j = atomic_fetch_add_explicit((threadgroup atomic_uint*)&ns, 1, memory_order_relaxed);
-        if (j < SMP_K) sv[j] = v, si[j] = as_type<int>(cand[i].y);
+    if (t < nh) {
+      const int tk = hist[t];
+      bool dup = false;
+      for (uint i = 0; i < t && !dup; ++i) dup = hist[i] == tk;
+      if (!dup) {
+        const uint u = atomic_fetch_add_explicit(&nuh_a, 1u, memory_order_relaxed);
+        uhist[u] = tk;
+        uint slot = (uint(tk) * 2654435761u) & 511u;
+        for (;;) {
+          int expected = -1;
+          if (atomic_compare_exchange_weak_explicit(&htab[slot], &expected, tk, memory_order_relaxed, memory_order_relaxed)) break;
+          slot = (slot + 1u) & 511u;
+        }
       }
     }
-    if (t < nh && (pass ? fkey(hv[t]) == T : fkey(hv[t]) > T) && hv[t] > -INFINITY) {
-      const uint j = atomic_fetch_add_explicit((threadgroup atomic_uint*)&ns, 1, memory_order_relaxed);
-      if (j < SMP_K) sv[j] = hv[t], si[j] = hist[t];
-    }
     threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint nu = atomic_load_explicit(&nuh_a, memory_order_relaxed);
+    device const half* xr = x + size_t(row) * p.K;
+    for (uint c = 4u * sg; c < nu; c += 64u) {
+      const int tk0 = uhist[c], tk1 = uhist[min(c + 1u, nu - 1u)], tk2 = uhist[min(c + 2u, nu - 1u)], tk3 = uhist[min(c + 3u, nu - 1u)];
+      device const half* w0p = W + size_t(tk0) * p.K;
+      device const half* w1p = W + size_t(tk1) * p.K;
+      device const half* w2p = W + size_t(tk2) * p.K;
+      device const half* w3p = W + size_t(tk3) * p.K;
+      float a0 = 0, a1 = 0, a2 = 0, a3 = 0;
+      for (uint k = lane * 8u; k < p.K; k += 256u) {
+        const float4 x0 = float4(*(device const half4*)(xr + k)), x1 = float4(*(device const half4*)(xr + k + 4u));
+        a0 += dot(float4(*(device const half4*)(w0p + k)), x0) + dot(float4(*(device const half4*)(w0p + k + 4u)), x1);
+        a1 += dot(float4(*(device const half4*)(w1p + k)), x0) + dot(float4(*(device const half4*)(w1p + k + 4u)), x1);
+        a2 += dot(float4(*(device const half4*)(w2p + k)), x0) + dot(float4(*(device const half4*)(w2p + k + 4u)), x1);
+        a3 += dot(float4(*(device const half4*)(w3p + k)), x0) + dot(float4(*(device const half4*)(w3p + k + 4u)), x1);
+      }
+      const float v0 = simd_sum(a0), v1 = simd_sum(a1), v2 = simd_sum(a2), v3 = simd_sum(a3);
+      if (lane == 0u) {
+        hv[c] = penalized(v0, pen);
+        if (c + 1u < nu) hv[c + 1u] = penalized(v1, pen);
+        if (c + 2u < nu) hv[c + 2u] = penalized(v2, pen);
+        if (c + 3u < nu) hv[c + 3u] = penalized(v3, pen);
+      }
+    }
   }
+  if (t == 0u) ns = 0u;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const uint nu = atomic_load_explicit(&nuh_a, memory_order_relaxed);
+  const uint k_top = clamp(uint(st[ST_TOPK]), 1u, SMP_K);
+  const bool hvalid = t < nu;
+  const float my_hv = hvalid ? hv[t] : -INFINITY;
+  const int my_hi = hvalid ? uhist[t] : 0;
+  const uint my_hkey = hvalid ? fkey(my_hv) : 0u;
+
+  if (n <= 2048u) {  // fast register-cached path: 1 device read of cand, 0 writes to cand
+    float rv[4];
+    int ri[4];
+    uint rkey[4];
+    uint rvalid = 0u;
+    for (uint j = 0; j < 4u; ++j) {
+      const uint idx = t + 512u * j;
+      if (idx < n) {
+        const float2 c = cand[idx];
+        const int tk = as_type<int>(c.y);
+        if (!(nu && in_htab(tk, htab))) {
+          rv[j] = c.x;
+          ri[j] = tk;
+          rkey[j] = fkey(c.x);
+          rvalid |= (1u << j);
+        }
+      }
+    }
+    const uint local_cnt = popcount(rvalid) + uint(hvalid);
+    const uint sg_sum = simd_sum(local_cnt);
+    if (lane == 0u) sg_cnt[sg] = sg_sum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint tot_valid = 0u;
+    for (uint q = 0; q < 16u; ++q) tot_valid += sg_cnt[q];
+    if (tot_valid <= SMP_K) {  // 0 radix passes: collect directly into sv / si
+      for (uint j = 0; j < 4u; ++j)
+        if (rvalid & (1u << j)) {
+          const uint pos = atomic_fetch_add_explicit((threadgroup atomic_uint*)&ns, 1u, memory_order_relaxed);
+          if (pos < SMP_K) sv[pos] = rv[j], si[pos] = ri[j];
+        }
+      if (hvalid) {
+        const uint pos = atomic_fetch_add_explicit((threadgroup atomic_uint*)&ns, 1u, memory_order_relaxed);
+        if (pos < SMP_K) sv[pos] = my_hv, si[pos] = my_hi;
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+    } else {
+      uint T = 0u, need = min(k_top, tot_valid);
+      for (uint pass = 0; pass < 4u; ++pass) {
+        const uint shift = 24u - 8u * pass;
+        const uint mask = pass == 0u ? 0u : ~((1u << (shift + 8u)) - 1u);
+        for (uint j = 0; j < 4u; ++j)
+          if ((rvalid & (1u << j)) && (rkey[j] & mask) == T)
+            atomic_fetch_add_explicit(&rhist[(rkey[j] >> shift) & 255u], 1u, memory_order_relaxed);
+        if (hvalid && (my_hkey & mask) == T)
+          atomic_fetch_add_explicit(&rhist[(my_hkey >> shift) & 255u], 1u, memory_order_relaxed);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        radix_step_sg0(rhist, s_bin, s_above, need, sg, lane);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        T |= s_bin << shift;
+        need -= s_above;
+      }
+      for (uint pass = 0; pass < 2u; ++pass) {
+        for (uint j = 0; j < 4u; ++j)
+          if ((rvalid & (1u << j)) && (pass ? rkey[j] == T : rkey[j] > T)) {
+            const uint pos = atomic_fetch_add_explicit((threadgroup atomic_uint*)&ns, 1u, memory_order_relaxed);
+            if (pos < SMP_K) sv[pos] = rv[j], si[pos] = ri[j];
+          }
+        if (hvalid && (pass ? my_hkey == T : my_hkey > T)) {
+          const uint pos = atomic_fetch_add_explicit((threadgroup atomic_uint*)&ns, 1u, memory_order_relaxed);
+          if (pos < SMP_K) sv[pos] = my_hv, si[pos] = my_hi;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+      }
+    }
+  } else {  // streaming fallback for n > 2048: 4-pass 8-bit radix (no device writes)
+    uint T = 0u, need = k_top;
+    for (uint pass = 0; pass < 4u; ++pass) {
+      const uint shift = 24u - 8u * pass;
+      const uint mask = pass == 0u ? 0u : ~((1u << (shift + 8u)) - 1u);
+      for (uint i = t; i < n; i += 512u) {
+        const float2 c = cand[i];
+        const int tk = as_type<int>(c.y);
+        if (nu && in_htab(tk, htab)) continue;
+        const uint ck = fkey(c.x);
+        if ((ck & mask) == T) atomic_fetch_add_explicit(&rhist[(ck >> shift) & 255u], 1u, memory_order_relaxed);
+      }
+      if (hvalid && (my_hkey & mask) == T)
+        atomic_fetch_add_explicit(&rhist[(my_hkey >> shift) & 255u], 1u, memory_order_relaxed);
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      radix_step_sg0(rhist, s_bin, s_above, need, sg, lane);
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      T |= s_bin << shift;
+      need -= s_above;
+    }
+    for (uint pass = 0; pass < 2u; ++pass) {
+      for (uint i = t; i < n; i += 512u) {
+        const float2 c = cand[i];
+        const int tk = as_type<int>(c.y);
+        if (nu && in_htab(tk, htab)) continue;
+        const uint ck = fkey(c.x);
+        if (pass ? ck == T : ck > T) {
+          const uint pos = atomic_fetch_add_explicit((threadgroup atomic_uint*)&ns, 1u, memory_order_relaxed);
+          if (pos < SMP_K) sv[pos] = c.x, si[pos] = tk;
+        }
+      }
+      if (hvalid && (pass ? my_hkey == T : my_hkey > T)) {
+        const uint pos = atomic_fetch_add_explicit((threadgroup atomic_uint*)&ns, 1u, memory_order_relaxed);
+        if (pos < SMP_K) sv[pos] = my_hv, si[pos] = my_hi;
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+  }
+
   const uint m = min(ns, SMP_K);
-  device float2* out = part + size_t(row) * nchunk * SMP_K;
-  if (t < SMP_K) {  // rank by value (ties: lower token), the list sorted descending
-    float v = t < m ? sv[t] : -INFINITY;
-    int tk = t < m ? si[t] : 0x7FFFFFFF;
-    uint rank = 0;
-    for (uint i = 0; i < m; ++i) rank += sv[i] > v || (sv[i] == v && si[i] < tk);
-    if (t < m) out[rank] = float2(v, as_type<float>(tk));
-    else out[t] = float2(-INFINITY, as_type<float>(0));
+  if (t < SMP_K) {  // rank descending (ties: lower token)
+    if (t < m) {
+      const float v = sv[t];
+      const int tk = si[t];
+      uint rank = 0u;
+      for (uint i = 0; i < m; ++i) rank += sv[i] > v || (sv[i] == v && si[i] < tk);
+      sv_s[rank] = v;
+      si_s[rank] = tk;
+    } else {
+      sv_s[t] = -INFINITY;
+      si_s[t] = 0;
+    }
   }
-  for (uint c = 1 + t; c < nchunk; c += 1024) out[c * SMP_K] = float2(-INFINITY, as_type<float>(0));
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (t != 0u) return;
+  const float T = as_type<float>(st[ST_TEMP]);
+  const float z0 = sv_s[0];
+  uint kk = min(k_top, max(m, 1u));
+  for (const float cut = z0 - DELTA * T; kk > 1u && !(sv_s[kk - 1u] >= cut);) --kk;
+  const uint keep = kk;
+  float w[SMP_K], sum = 0.0f;
+  for (uint i = 0; i < keep; ++i) sum += w[i] = T > 0 ? exp((sv_s[i] - z0) / T) : float(i == 0u);
+  for (uint i = 0; i < SMP_K; ++i) {
+    dp[row * SMP_K + i] = i < keep ? w[i] / sum : 0.0f;
+    dt[row * SMP_K + i] = i < keep ? si_s[i] : -1;
+  }
+  if (!p.verify) {
+    const float u = rng_u(uint(st[ST_SEED]), p.pos0, 0u) * sum;
+    float cum = 0.0f;
+    uint pick = keep - 1u;
+    for (uint i = 0; i < keep; ++i)
+      if ((cum += w[i]) > u) { pick = i; break; }
+    tokens[p.pos0] = si_s[pick];
+  } else if (p.xn && row == 0u) {  // fused head_mode update for sampled verify (indirect grids)
+    const bool was = hm[9] != 0u;
+    uint tot = 0u;
+    if (was) {
+      for (uint r = 0; r < p.M; ++r) tot += cest[r];
+    } else {
+      tot = cest[0];
+    }
+    const bool full = tot > (was ? HM_SCREEN : HM_FULL);
+    const uint tiles = (p.N + 31u) / 32u, s = full ? 0u : 1u, f = full ? 1u : 0u;
+    hm[0] = s, hm[1] = s * tiles, hm[2] = s;
+    hm[3] = s * p.M, hm[4] = s, hm[5] = s;
+    hm[6] = s * ((p.N + HC - 1u) / HC), hm[7] = s, hm[8] = s;
+    hm[9] = f, hm[10] = f * tiles, hm[11] = f;
+    hm[12] = f * p.M, hm[13] = f, hm[14] = f;
+    hm[HM_NFULL] += was, hm[HM_N] += 1u;
+    ((device float*)hm)[HM_ROWS] += float(tot);
+  }
 }
 
 // Every row whose upper bound lq + E ||x|| reaches the bound: its fp16 logit and row into the row's candidate list
-// (cand, its count ccnt), so topk_list sees the exact top of the distribution. Grid (chunks of HC, rows).
+// (only surviving v >= L are written to cand, keeping topk_list's input tiny). For M > 1 (verify), a single
+// threadgroup per 256-vocab chunk handles up to 16 verify rows at once: E is read once and each unique candidate's
+// embedding row W[idx] is read from DRAM once and dotted against all active verify rows. Grid (chunks of HC, ceil(M/16)).
 kernel void head_rescore_k(device const float* lq [[buffer(0)]], device const half* E [[buffer(1)]], device const float2* hb [[buffer(2)]],
                            device const half* W [[buffer(3)]], device const half* x [[buffer(4)]], constant Dims& p [[buffer(5)]],
-                           device float2* cand [[buffer(6)]], device atomic_uint* ccnt [[buffer(8)]],
+                           device float2* cand [[buffer(6)]], device atomic_uint* cest [[buffer(7)]], device atomic_uint* ccnt [[buffer(8)]],
                            uint2 gr [[threadgroup_position_in_grid]], uint t [[thread_index_in_threadgroup]],
                            uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
   threadgroup uint list[HC + 4];
+  threadgroup ushort masks[HC + 4];
+  threadgroup float s_L[16], s_rn[16];
   threadgroup atomic_uint count;
-  const uint g = gr.x;
-  lq += size_t(gr.y) * p.N, x += size_t(gr.y) * p.K;
-  const float L = hb[gr.y].x, r = hb[gr.y].y;
+  const uint g = gr.x, row0 = gr.y * 16u, nr_rows = min(16u, p.M - row0);
   const uint i = g * HC + t;
-  if (t == 0) atomic_store_explicit(&count, 0, memory_order_relaxed);
+  if (t == 0u) atomic_store_explicit(&count, 0u, memory_order_relaxed);
+  if (t < nr_rows) {
+    const float2 h = hb[row0 + t];
+    s_L[t] = h.x;
+    s_rn[t] = h.y;
+  }
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  const bool keep = i < p.N && lq[i] + float(E[i]) * r >= L;
-  if (keep) list[atomic_fetch_add_explicit(&count, 1, memory_order_relaxed)] = i;
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  const uint n = atomic_load_explicit(&count, memory_order_relaxed);
-  threadgroup uint base;
-  if (t == 0) base = n ? atomic_fetch_add_explicit(&ccnt[gr.y], n, memory_order_relaxed) : 0;
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  cand += size_t(gr.y) * CAPC;
-  for (uint c = 4 * sg; c < n; c += 32) {
-    uint row[4];
-    for (uint j = 0; j < 4; ++j) row[j] = list[min(c + j, n - 1)];
-    float acc[4] = {};
-    for (uint k = lane * 8; k < p.K; k += 256) {
-      const float4 x0 = float4(*(device const half4*)(x + k)), x1 = float4(*(device const half4*)(x + k + 4));
-      for (uint j = 0; j < 4; ++j) {
-        device const half4* w = (device const half4*)(W + size_t(row[j]) * p.K + k);
-        acc[j] += dot(float4(w[0]), x0) + dot(float4(w[1]), x1);
+  if (nr_rows == 1u) {
+    const float L = s_L[0], r = s_rn[0];
+    const bool keep = i < p.N && lq[size_t(row0) * p.N + i] + float(E[i]) * r >= L;
+    if (keep) list[atomic_fetch_add_explicit(&count, 1u, memory_order_relaxed)] = i;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint n = atomic_load_explicit(&count, memory_order_relaxed);
+    if (n == 0u) return;
+    device const half* xr = x + size_t(row0) * p.K;
+    device float2* cr = cand + size_t(row0) * CAPC;
+    for (uint c = 4u * sg; c < n; c += 32u) {
+      uint row_id[4];
+      for (uint j = 0; j < 4u; ++j) row_id[j] = list[min(c + j, n - 1u)];
+      float acc[4] = {};
+      for (uint k = lane * 8u; k < p.K; k += 256u) {
+        const float4 x0 = float4(*(device const half4*)(xr + k)), x1 = float4(*(device const half4*)(xr + k + 4u));
+        for (uint j = 0; j < 4u; ++j) {
+          device const half4* w = (device const half4*)(W + size_t(row_id[j]) * p.K + k);
+          acc[j] += dot(float4(w[0]), x0) + dot(float4(w[1]), x1);
+        }
+      }
+      for (uint j = 0; j < 4u; ++j) {
+        const float v = simd_sum(acc[j]);
+        if (lane == 0u && c + j < n && v >= L) {
+          const uint pos = atomic_fetch_add_explicit(&ccnt[row0], 1u, memory_order_relaxed);
+          if (pos < CAPC) cr[pos] = float2(v, as_type<float>(int(row_id[j])));
+        }
       }
     }
-    for (uint j = 0; j < 4; ++j) {
-      const float v = simd_sum(acc[j]);
-      if (lane == 0 && c + j < n && base + c + j < CAPC) cand[base + c + j] = float2(v, as_type<float>(int(row[j])));
+    return;
+  }
+  uint mask = 0u;
+  if (i < p.N) {
+    const float ei = float(E[i]);
+    for (uint r = 0; r < nr_rows; ++r)
+      if (lq[size_t(row0 + r) * p.N + i] + ei * s_rn[r] >= s_L[r]) mask |= (1u << r);
+  }
+  if (mask != 0u) {
+    const uint pos = atomic_fetch_add_explicit(&count, 1u, memory_order_relaxed);
+    list[pos] = i;
+    masks[pos] = ushort(mask);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const uint n = atomic_load_explicit(&count, memory_order_relaxed);
+  if (n == 0u) return;
+  if (t == 0u) atomic_fetch_add_explicit(&cest[0], n, memory_order_relaxed);
+  for (uint c = sg; c < n; c += 8u) {
+    const uint idx = list[c];
+    uint mk = uint(masks[c]);
+    device const half* wbase = W + size_t(idx) * p.K;
+    while (mk) {
+      const uint r0 = ctz(mk); mk &= mk - 1u;
+      const uint m1 = mk != 0u; const uint r1 = m1 ? ctz(mk) : r0; mk &= mk - 1u;
+      const uint m2 = mk != 0u; const uint r2 = m2 ? ctz(mk) : r0; mk &= mk - 1u;
+      const uint m3 = mk != 0u; const uint r3 = m3 ? ctz(mk) : r0; mk &= mk - 1u;
+      device const half* x0 = x + size_t(row0 + r0) * p.K;
+      device const half* x1 = x + size_t(row0 + r1) * p.K;
+      device const half* x2 = x + size_t(row0 + r2) * p.K;
+      device const half* x3 = x + size_t(row0 + r3) * p.K;
+      float a0 = 0, a1 = 0, a2 = 0, a3 = 0;
+      for (uint k = lane * 8u; k < p.K; k += 256u) {
+        const float4 w0 = float4(*(device const half4*)(wbase + k)), w1 = float4(*(device const half4*)(wbase + k + 4u));
+        a0 += dot(w0, float4(*(device const half4*)(x0 + k))) + dot(w1, float4(*(device const half4*)(x0 + k + 4u)));
+        if (m1) a1 += dot(w0, float4(*(device const half4*)(x1 + k))) + dot(w1, float4(*(device const half4*)(x1 + k + 4u)));
+        if (m2) a2 += dot(w0, float4(*(device const half4*)(x2 + k))) + dot(w1, float4(*(device const half4*)(x2 + k + 4u)));
+        if (m3) a3 += dot(w0, float4(*(device const half4*)(x3 + k))) + dot(w1, float4(*(device const half4*)(x3 + k + 4u)));
+      }
+      const float v0 = simd_sum(a0);
+      if (lane == 0u && v0 >= s_L[r0]) {
+        const uint pos = atomic_fetch_add_explicit(&ccnt[row0 + r0], 1u, memory_order_relaxed);
+        if (pos < CAPC) cand[size_t(row0 + r0) * CAPC + pos] = float2(v0, as_type<float>(int(idx)));
+      }
+      if (m1) {
+        const float v1 = simd_sum(a1);
+        if (lane == 0u && v1 >= s_L[r1]) {
+          const uint pos = atomic_fetch_add_explicit(&ccnt[row0 + r1], 1u, memory_order_relaxed);
+          if (pos < CAPC) cand[size_t(row0 + r1) * CAPC + pos] = float2(v1, as_type<float>(int(idx)));
+        }
+      }
+      if (m2) {
+        const float v2 = simd_sum(a2);
+        if (lane == 0u && v2 >= s_L[r2]) {
+          const uint pos = atomic_fetch_add_explicit(&ccnt[row0 + r2], 1u, memory_order_relaxed);
+          if (pos < CAPC) cand[size_t(row0 + r2) * CAPC + pos] = float2(v2, as_type<float>(int(idx)));
+        }
+      }
+      if (m3) {
+        const float v3 = simd_sum(a3);
+        if (lane == 0u && v3 >= s_L[r3]) {
+          const uint pos = atomic_fetch_add_explicit(&ccnt[row0 + r3], 1u, memory_order_relaxed);
+          if (pos < CAPC) cand[size_t(row0 + r3) * CAPC + pos] = float2(v3, as_type<float>(int(idx)));
+        }
+      }
     }
   }
 }
 
 // A verify's rows from their full fp16 logits lg [row][N] (hgemm_vk_f32, the tied embedding): every token that can be
-// in the row's top-k into the row's candidate list, for topk_list. The bound: the (k + history)-th largest of the
-// 1024 threads' bests (each a distinct token, at most `history` of them penalized: k unpenalized tokens reach it, so
-// the k-th largest penalized logit does), and DELTA T below the top as head_seed_k (a penalized top is at least
-// min(top, penalized(top))). History tokens below the bound: topk_list scores them itself. cest: the rows the screen
-// would have rescored for this row (logit + E ||x|| reaching the bound), for head_mode. Grid rows, 1024 threads.
+// in the row's top-k into the row's candidate list, for topk_list. Grid rows, 1024 threads.
 kernel void head_full_k(device const float* lg [[buffer(0)]], device float2* cand [[buffer(1)]], device uint* ccnt [[buffer(2)]],
                         device const half* E [[buffer(3)]], device const float* xnorm [[buffer(4)]], device uint* cest [[buffer(5)]],
                         constant Dims& p [[buffer(6)]], ST_PARAM,
                         uint row [[threadgroup_position_in_grid]], uint t [[thread_index_in_threadgroup]],
                         uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
-  threadgroup uint cnt[32];
+  threadgroup atomic_uint rhist[256], count;
+  threadgroup uint cnt[32], s_bin, s_above;
   threadgroup float red[32];
-  threadgroup atomic_uint count;
   lg += size_t(row) * p.N, cand += size_t(row) * CAPC;
   float best = -INFINITY;
-  for (uint i = t; i < p.N; i += 1024) best = max(best, lg[i]);
+  for (uint i = t; i < p.N; i += 1024u) best = max(best, lg[i]);
   const uint key = fkey(best);
   const float pen = as_type<float>(st[ST_PEN]);
   const uint k = clamp(uint(st[ST_TOPK]), 1u, SMP_K), nh = pen != 0 ? min(uint(st[ST_PEN_N]), 256u) : 0u;
   const uint want = min(k + nh, min(p.N, 1024u));
   float top = simd_max(best);
-  if (lane == 0) red[sg] = top;
-  uint T = 0;
-  for (int b = 31; b >= 0; --b) {  // the largest T with at least `want` thread bests >= T
-    const uint c = T | (1u << b);
-    const uint n = simd_sum(uint(key >= c));
-    if (lane == 0) cnt[sg] = n;
+  if (lane == 0u) red[sg] = top;
+  if (t < 256u) atomic_store_explicit(&rhist[t], 0u, memory_order_relaxed);
+  if (t == 0u) atomic_store_explicit(&count, 0u, memory_order_relaxed);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  uint T = 0u, need = want;
+  for (uint pass = 0; pass < 4u; ++pass) {
+    const uint shift = 24u - 8u * pass;
+    const uint mask = pass == 0u ? 0u : ~((1u << (shift + 8u)) - 1u);
+    if ((key & mask) == T) atomic_fetch_add_explicit(&rhist[(key >> shift) & 255u], 1u, memory_order_relaxed);
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    uint tot = 0;
-    for (uint q = 0; q < 32; ++q) tot += cnt[q];
+    radix_step_sg0(rhist, s_bin, s_above, need, sg, lane);
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (tot >= want) T = c;
+    T |= s_bin << shift;
+    need -= s_above;
   }
-  for (uint q = 0; q < 32; ++q) top = max(top, red[q]);
+  for (uint q = 0; q < 32u; ++q) top = max(top, red[q]);
   const float Tc = as_type<float>(st[ST_TEMP]);
   const float L = max(funkey(T), (pen != 0 ? min(top, penalized(top, pen)) : top) - DELTA * Tc);
-  if (t == 0) atomic_store_explicit(&count, 0, memory_order_relaxed);
-  threadgroup_barrier(mem_flags::mem_threadgroup);
   const float r = xnorm[row];
-  uint est = 0;
-  for (uint i = t; i < p.N; i += 1024) {
+  uint est = 0u;
+  for (uint i = t; i < p.N; i += 1024u) {
     const float v = lg[i];
-    if (v >= L) cand[atomic_fetch_add_explicit(&count, 1, memory_order_relaxed)] = float2(v, as_type<float>(int(i)));
+    if (v >= L) cand[atomic_fetch_add_explicit(&count, 1u, memory_order_relaxed)] = float2(v, as_type<float>(int(i)));
     est += v + float(E[i]) * r >= L;
   }
   est = simd_sum(est);
-  if (lane == 0) cnt[sg] = est;
+  if (lane == 0u) cnt[sg] = est;
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  if (t != 0) return;
+  if (t != 0u) return;
   ccnt[row] = atomic_load_explicit(&count, memory_order_relaxed);
-  uint tot = 0;
-  for (uint q = 0; q < 32; ++q) tot += cnt[q];
+  uint tot = 0u;
+  for (uint q = 0; q < 32u; ++q) tot += cnt[q];
   cest[row] = tot;
-}
-
-// Which head the next sampled verify takes, from this one's rows the screen rescores (ccnt: head_rescore_k's lists; a
-// full head's: cest, head_full_k's estimate of them): the screen costs its GEMM, the seeds and 4 KB a row rescored, the full head the
-// embedding once (512 MB), whatever the rows; the two meet near HM_FULL rows. hm: the five dispatches' indirect grids [5][3] (the screen's GEMM, head_seed_k, head_rescore_k; the fp16
-// GEMM, head_full_k), a mode's own set and the other's zero; then counters (lfm.mm: HM_NFULL ..). One thread.
-// Dims: N the vocabulary, M the verify's rows, K: 1 the screen always, 2 the full head always.
-constant constexpr uint HM_FULL = 100000, HM_SCREEN = 60000;  // to the full head above, back to the screen below (measured)
-enum : int { HM_NFULL = 15, HM_N = 16, HM_ROWS = 17 };  // verifies with the full head, verifies; rows the screen rescores (a float sum)
-kernel void head_mode(device const uint* ccnt [[buffer(0)]], device const uint* cest [[buffer(1)]], device uint* hm [[buffer(2)]],
-                      constant Dims& p [[buffer(3)]]) {
-  const bool was = hm[9] != 0;
-  uint tot = 0;
-  for (uint r = 0; r < p.M; ++r) tot += was ? cest[r] : ccnt[r];
-  const bool full = p.K ? p.K == 2 : tot > (was ? HM_SCREEN : HM_FULL);
-  const uint tiles = (p.N + 31) / 32, s = full ? 0 : 1, f = full ? 1 : 0;
-  hm[0] = s, hm[1] = s * tiles, hm[2] = s;
-  hm[3] = s * p.M, hm[4] = s, hm[5] = s;
-  hm[6] = s * ((p.N + HC - 1) / HC), hm[7] = s * p.M, hm[8] = s;
-  hm[9] = f, hm[10] = f * tiles, hm[11] = f;
-  hm[12] = f * p.M, hm[13] = f, hm[14] = f;
-  hm[HM_NFULL] += was, hm[HM_N] += 1;
-  ((device float*)hm)[HM_ROWS] += float(tot);
-}
-
-// Grid rows, 128 threads (a thread a chunk: a vocabulary up to 131072). p.N: the vocabulary, p.verify: a
-// verify's rows (distributions only), p.pos0: the position a draw is for.
-kernel void sample_rows(device const float2* part [[buffer(0)]], device float* dp [[buffer(1)]], device int* dt [[buffer(2)]],
-                        device int* out [[buffer(3)]], constant Dims& p [[buffer(4)]], ST_PARAM,
-                        uint row [[threadgroup_position_in_grid]], uint t [[thread_index_in_threadgroup]],
-                        uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
-  threadgroup float bv[4], sv[SMP_K];
-  threadgroup int bi[4], stok[SMP_K];
-  const uint nchunk = (p.N + 1023) / 1024, k = clamp(uint(st[ST_TOPK]), 1u, SMP_K);
-  device const float2* mine = part + (size_t(row) * nchunk + t) * SMP_K;
-  uint at = 0;
-  float head = t < nchunk ? mine[0].x : -INFINITY;
-  for (uint r = 0; r < k; ++r) {  // a k-way merge of the chunks' sorted lists: the best head, k times
-    float best = head;
-    int idx = int(t);
-    for (uint o = 16; o > 0; o /= 2) best_of(best, idx, simd_shuffle_down(best, o), simd_shuffle_down(idx, o));
-    if (lane == 0) bv[sg] = best, bi[sg] = idx;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    best = bv[0], idx = bi[0];
-    for (uint q = 1; q < 4; ++q) best_of(best, idx, bv[q], bi[q]);
-    if (int(t) == idx) {
-      sv[r] = head, stok[r] = as_type<int>(mine[at].y);
-      head = ++at < SMP_K ? mine[at].x : -INFINITY;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-  }
-  if (t != 0) return;
-  const float T = as_type<float>(st[ST_TEMP]);
-  const float z0 = sv[0];
-  // Tokens more than DELTA T below the top are left out here, whatever list they came in (the screen's lists hold
-  // some of them, the full head's none: head_seed_k, head_full_k), so a row's distribution does not depend on the
-  // head that made its list; they weigh e^-DELTA each against the top (head_seed_k's note).
-  uint kk = k;
-  for (const float cut = z0 - DELTA * T; kk > 1 && !(sv[kk - 1] >= cut);) --kk;
-  const uint keep = kk;
-  float w[SMP_K], sum = 0;
-  for (uint i = 0; i < keep; ++i) sum += w[i] = T > 0 ? exp((sv[i] - z0) / T) : float(i == 0);
-  for (uint i = 0; i < SMP_K; ++i) {
-    dp[row * SMP_K + i] = i < keep ? w[i] / sum : 0;
-    dt[row * SMP_K + i] = i < keep ? stok[i] : -1;
-  }
-  if (p.verify) return;
-  const float u = rng_u(uint(st[ST_SEED]), p.pos0, 0) * sum;
-  float cum = 0;
-  uint pick = keep - 1;
-  for (uint i = 0; i < keep; ++i)
-    if ((cum += w[i]) > u) { pick = i; break; }
-  out[0] = stok[pick];
 }
 
 // Sampling: the drafts are certain (a point mass each), so a draft x after row r is kept with probability p_r(x);
