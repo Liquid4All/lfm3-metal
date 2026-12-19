@@ -524,7 +524,7 @@ struct Engine {
     d.xn = next == "final_norm";  // the last norm also gives ||x|| for the head's bounds
     if (tap_i >= 0) d.tapN = uint32_t(taps.size()) * m.H, d.tapK = tap_i * m.H;
     const char* kn = M == 1 ? "residual_norm" : M <= VMAX ? "residual_norm_v" : "residual_norm_pf";
-    const int extra = M <= VMAX ? pf_take(d, 0, M == 1 ? (32 << 10) : (64 << 10)) : 0;
+    const int extra = M <= VMAX ? pf_take(d, 0, 32 << 10) : 0;
     set(e, kn, {{o, 0}, {h, 0}, {m.buf, m.at(post)}, {m.buf, m.at(next)}, {x, 0}}, d);
     [e setBuffer:tap_i >= 0 ? tap : x offset:tap_i >= 0 ? size_t(tap_row) * taps.size() * m.H * 2 : 0 atIndex:6];
     [e setBuffer:xnb offset:0 atIndex:7];
@@ -814,7 +814,7 @@ struct Engine {
     };
     auto conv_out_norm = [&](const std::string& w, const std::string& next) {  // h += conv(o) (output side), x = norm(h)
       Dims d = dd(B, 0, 0);
-      const int ex = pf_take(d, 0, 64 << 10);
+      const int ex = pf_take(d, 0, 32 << 10);
       set(e, "add_conv_norm", {{o, 0}, {h, 0}, {dkc, 0}, {dm.buf, dm.at(next)}, {x, 0}}, d);
       [e setBuffer:dm.buf offset:dm.at(w + "_base") + size_t(2) * H * 2 atIndex:6];
       pf_bind(e);
