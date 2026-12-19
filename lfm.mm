@@ -131,6 +131,7 @@ struct Engine {
   int Lmax, QKVG, nconv = 0;
   static constexpr int HC = 256;       // rows per head chunk (lfm.metal)
   static constexpr int MAX_SPLIT = 32;  // attention key splits
+  static constexpr int DEC_SPLIT = 16;  // of them, the most a decode step uses (attn_dec, attn_merge)
   // Kernel shapes (measured)
   int qv_r = 2, qv_s = 4;      // decode matvec: rows per simdgroup, simdgroups per threadgroup
   int qk_r = 2, qk_s = 8;      // decode matvec, N <= 2048: split K (rows per threadgroup, simdgroups)
@@ -182,15 +183,18 @@ struct Engine {
     return int(d.pfT);
   }
   void pf_bind(id<MTLComputeCommandEncoder> e) {
-    if (pf_b) {
-      [e setBuffer:pf_b offset:pf_o atIndex:29];
-      [e setBuffer:pf_sink offset:0 atIndex:28];
-    }
+    // Nothing to prefetch (pfN = 0: never read): the sink at both indices, so that no kernel argument is unbound.
+    [e setBuffer:pf_b ? pf_b : pf_sink offset:pf_b ? pf_o : 0 atIndex:29];
+    [e setBuffer:pf_sink offset:0 atIndex:28];
   }
   int conv_tg = 128;  // verify short conv: threads per threadgroup
   int vsplit = 32;    // verify / draft attention: keys per split
   id<MTLBuffer> xnb;  // ||x|| per row of the last norm (the head's bounds)
-  id<MTLBuffer> xcorr;  // M=1 decode precomputed qgemv activation correction [64]
+  // The decode matvec's activation correction, one value per group of 32 of x [64]: written by the norms of a
+  // one-row forward (rmsnorm with Dims.xn, residual_norm_256 with M = 1) together with x. xcorr_valid: xcorr is for
+  // the x in the buffer now. Only those norms may leave it true: whatever else writes x must clear it, or the
+  // matvec (qgemv_c) reads the correction of another x and the logits are wrong without any error.
+  id<MTLBuffer> xcorr;
   bool xcorr_valid = false;
   id<MTLBuffer> h, x, bcx, y, o, qkvg, Q, att, ff, logits, dlogits, part, tokens, Op, ML, cstate, lo, hb;
   id<MTLBuffer> emb_rows, emb_feat;  // prompt rows whose embedding is given (a picture's features)
@@ -629,7 +633,7 @@ struct Engine {
           go(e, MTLSizeMake((M + 31) / 32, m.Hq, 1), MTLSizeMake(64, 1, 1));
         } else {  // decode: split keys, then the merge
           const int lk = full ? pos0 + 1 : std::min(pos0 + 1, m.window);
-          d.nsplit = std::clamp((lk + split_keys - 1) / split_keys, 1, 16);
+          d.nsplit = std::clamp((lk + split_keys - 1) / split_keys, 1, DEC_SPLIT);
           set(e, "attn_dec", {{Q, 0}, {kvK, kc[l]}, {kvV, kc[l]}, {Op, 0}, {ML, 0}, {qkvg, 0}, {att, 0}}, d);
           go(e, MTLSizeMake(d.nsplit, m.Hkv, 1), MTLSizeMake(256, 1, 1));
           if (d.nsplit > 1) {
@@ -791,6 +795,7 @@ struct Engine {
     if (parts & CONTEXT) {
       if (cyc) n = vrows();
       matmul(e, dm, "fc", tap, 0, y, n, H, int(taps.size()) * H);
+      xcorr_valid = false;  // (x is the drafter's from here)
       set(e, "rmsnorm_h", {{y, 0}, {dm.buf, dm.at("hidden_norm")}, {x, 0}}, dd(n, 0, 0));
       [e setBuffer:xcorr offset:0 atIndex:4];
       go(e, MTLSizeMake(n, 1, 1), MTLSizeMake(256, 1, 1));
@@ -814,6 +819,7 @@ struct Engine {
     };
     set(e, "embed", {{dtok, 0}, {m.buf, m.at("embed")}, {h, 0}}, dims(0, 0, 0, B));
     go(e, MTLSizeMake(H / 256, B, 1), MTLSizeMake(256, 1, 1));
+    xcorr_valid = false;  // (x is the drafter's from here)
     set(e, "rmsnorm", {{h, 0}, {dm.buf, dm.at("L0.in_norm")}, {x, 0}}, dd(B, 0, 0));
     [e setBuffer:xcorr offset:0 atIndex:4];
     go(e, MTLSizeMake(B, 1, 1), MTLSizeMake(256, 1, 1));
