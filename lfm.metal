@@ -95,10 +95,9 @@ kernel void embed_rows(device const int* rows [[buffer(0)]], device const half* 
 }
 
 // x = rmsnorm(h) * w. One threadgroup, 256 threads x 2 float4/half4 vectors.
-// When p.xn (M == 1 decode), also precomputes qgemv activation correction xcorr[64].
 template <typename T>
 kernel void rmsnorm(device const T* h [[buffer(0)]], device const half* w [[buffer(1)]], device half* x [[buffer(2)]],
-                    constant Dims& p [[buffer(3)]], device float* xcorr [[buffer(4)]],
+                    constant Dims& p [[buffer(3)]],
                     uint m [[threadgroup_position_in_grid]], uint t [[thread_index_in_threadgroup]],
                     uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
   threadgroup float red[8];
@@ -112,20 +111,11 @@ kernel void rmsnorm(device const T* h [[buffer(0)]], device const half* w [[buff
   const float inv = rsqrt(tg_sum_fast(ss, red, sg, lane, 8) / p.H + p.eps);
   for (uint j = 0; j < 2; ++j) {
     const uint i = t + 256 * j;
-    const half4 xv = half4(v[j] * inv * float4(w4[i]));
-    x4[i] = xv;
-    if (p.xn && m == 0u) {
-      const float4 xf = float4(xv);
-      float c = fma(1032.0f, xf.x + xf.z, 72.0f * (xf.y + xf.w));
-      c += simd_shuffle_xor(c, 1);
-      c += simd_shuffle_xor(c, 2);
-      c += simd_shuffle_xor(c, 4);
-      if ((lane & 7u) == 0u) xcorr[i >> 3] = c;
-    }
+    x4[i] = half4(v[j] * inv * float4(w4[i]));
   }
 }
-template [[host_name("rmsnorm")]] kernel void rmsnorm<float>(device const float*, device const half*, device half*, constant Dims&, device float*, uint, uint, uint, uint);
-template [[host_name("rmsnorm_h")]] kernel void rmsnorm<half>(device const half*, device const half*, device half*, constant Dims&, device float*, uint, uint, uint, uint);
+template [[host_name("rmsnorm")]] kernel void rmsnorm<float>(device const float*, device const half*, device half*, constant Dims&, uint, uint, uint, uint);
+template [[host_name("rmsnorm_h")]] kernel void rmsnorm<half>(device const half*, device const half*, device half*, constant Dims&, uint, uint, uint, uint);
 
 // Sandwich residual: h += rmsnorm(o) * w_post; x = rmsnorm(h) * w_next.
 // One threadgroup per row, RN threads x vectorized loads (half4/float4 for RN<=512, half2/float2 for RN=1024).
@@ -133,7 +123,7 @@ template [[host_name("rmsnorm_h")]] kernel void rmsnorm<half>(device const half*
 template <uint RN>
 kernel void residual_norm(device const half* o [[buffer(0)]], device float* h [[buffer(1)]], device const half* w_post [[buffer(2)]],
                           device const half* w_next [[buffer(3)]], device half* x [[buffer(4)]], constant Dims& p [[buffer(5)]],
-                          device half* tap [[buffer(6)]], device float* xnorm [[buffer(7)]], device float* xcorr [[buffer(8)]], PF_PARAM,
+                          device half* tap [[buffer(6)]], device float* xnorm [[buffer(7)]], PF_PARAM,
                           uint m [[threadgroup_position_in_grid]], uint t [[thread_index_in_threadgroup]],
                           uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
   constexpr uint VW = (2048 / RN) >= 4 ? 4 : 2;
@@ -166,19 +156,6 @@ kernel void residual_norm(device const half* o [[buffer(0)]], device float* h [[
     xv[j] = HV(hv[j] * inv_h * FV(wnp[t + RN * j]));
     xvp[t + RN * j] = xv[j];
   }
-  if constexpr (RN == 256) {
-    if (p.M == 1u) {
-      for (uint j = 0; j < NV; ++j) {
-        const uint i = t + RN * j;
-        const float4 xf = float4(xv[j]);
-        float c = fma(1032.0f, xf.x + xf.z, 72.0f * (xf.y + xf.w));
-        c += simd_shuffle_xor(c, 1);
-        c += simd_shuffle_xor(c, 2);
-        c += simd_shuffle_xor(c, 4);
-        if ((lane & 7u) == 0u) xcorr[i >> 3] = c;
-      }
-    }
-  }
   if (p.xn) {  // ||x||, for the head's bounds
     float sx = 0;
     for (uint j = 0; j < NV; ++j) {
@@ -190,7 +167,7 @@ kernel void residual_norm(device const half* o [[buffer(0)]], device float* h [[
   }
 }
 #define RESNORM(rn) template [[host_name("residual_norm_" #rn)]] kernel void residual_norm<rn>(device const half*, device float*, \
-    device const half*, device const half*, device half*, constant Dims&, device half*, device float*, device float*, PF_PARAM_T, uint, uint, \
+    device const half*, device const half*, device half*, constant Dims&, device half*, device float*, PF_PARAM_T, uint, uint, \
     uint, uint);
 RESNORM(256) RESNORM(1024)
 
@@ -252,48 +229,48 @@ kernel void repack_tile(device const uint* src [[buffer(0)]], device const half*
 // ---------------------------------------------------------------- matrix-vector (decode)
 // y[n] = W[n] . x. A simdgroup owns R rows; lane l takes the groups l, l + 32, ...
 // of every row: one 16-byte load is a whole group (32 codes), plus its scale.
-// Decoding: OR-ing a nibble pair into fp16 1024.0 gives 1024 + q (or 1024 + 16 q
-// for the odd codes, whose x is pre-scaled by 1/16), so a group's dot is
-//   d * (sum h x' - c),  c = 1024 sum x' + 8 sum x   (x' = x, or x / 16 for odd codes),
-// where c depends only on x: computed once per group and shared by the R rows.
+// Decoding: OR-ing a nibble pair into fp16 1024.0 and subtracting 1032.0h gives exact half2(q - 8),
+// accumulated per 32-element group in float2 via mixed-precision fma(float2(w), float2(x), s) (keeping
+// half2 xh in registers and eliminating xcorr/qgemv_c while preserving full fp32 group-dot precision).
 // EPI 0: half out; 1: SwiGLU (rows 2i = w1, 2i + 1 = w3; out[i] = silu(y[2i]) y[2i + 1]); 2: float out.
-inline float2 nib(uint v, uint mask) { return float2(as_type<half2>((v & mask) | 0x64006400u)); }
-
-template <int EPI, uint QV_R, uint QV_S, bool HAS_CORR = false>  // rows per simdgroup, simdgroups per threadgroup
+template <int EPI, uint QV_R, uint QV_S>  // rows per simdgroup, simdgroups per threadgroup
 kernel void qgemv(device const uint4* W [[buffer(0)]], device const half* S [[buffer(1)]], device const half* x [[buffer(2)]],
-                  device void* y [[buffer(3)]], constant Dims& p [[buffer(4)]], device const float* xcorr [[buffer(5)]],
+                  device void* y [[buffer(3)]], constant Dims& p [[buffer(4)]],
                   uint tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
                   uint lane [[thread_index_in_simdgroup]]) {
   const uint r0 = (tg * QV_S + sg) * QV_R;
   if (r0 >= p.N) return;
   const uint ng = p.K / G;  // groups per row
   float acc[QV_R] = {};
+  constexpr half z = 1032.0h;  // 1024 + the code's zero
   for (uint g = lane; g < ng; g += 32) {
     // x of this group, in the decode order of a word: (k, k + 16) for k = 4w, 4w + 1, 4w + 2, 4w + 3
     device const half4* xp = (device const half4*)(x + g * G);
-    float2 xe[4][2], xo[4][2];  // [word][pair]: nibbles (0, 4), (2, 6); nibbles (1, 5), (3, 7) / 16
-    float se = 0, so = 0;
+    half2 xh[4][4];
     for (uint w = 0; w < 4; ++w) {  // word w (repack_q4): codes 4w .. 4w + 3, then 4w + 16 .. 4w + 19
-      const float4 a = float4(xp[w]), b = float4(xp[w + 4]);
-      xe[w][0] = float2(a.x, b.x), xe[w][1] = float2(a.z, b.z);
-      xo[w][0] = float2(a.y, b.y) * (1.0f / 16), xo[w][1] = float2(a.w, b.w) * (1.0f / 16);
-      if constexpr (!HAS_CORR) {
-        se += a.x + a.z + b.x + b.z;
-        so += a.y + a.w + b.y + b.w;
-      }
+      const half4 a = xp[w], b = xp[w + 4];
+      xh[w][0] = half2(a.x, b.x);
+      xh[w][1] = half2(a.y, b.y);
+      xh[w][2] = half2(a.z, b.z);
+      xh[w][3] = half2(a.w, b.w);
     }
-    const float c = HAS_CORR ? xcorr[g] : fma(1032.0f, se, 72.0f * so);
     for (uint r = 0; r < QV_R; ++r) {
       const size_t row = r0 + r;
       const uint4 v = W[row * ng + g];
-      const float d = S[row * ng + g];
-      float s = 0;
+      const float d = float(S[row * ng + g]);
+      float2 s0 = 0, s1 = 0;
       for (uint w = 0; w < 4; ++w) {
-        const uint u = v[w], u8 = u >> 8;
-        s += dot(nib(u, 0x000F000Fu), xe[w][0]) + dot(nib(u, 0x00F000F0u), xo[w][0]) +
-             dot(nib(u8, 0x000F000Fu), xe[w][1]) + dot(nib(u8, 0x00F000F0u), xo[w][1]);
+        const uint u = v[w];
+        const half2 a = as_type<half2>((u & 0x000F000Fu) | 0x64006400u) - z;
+        const half2 b = as_type<half2>(((u >> 4) & 0x000F000Fu) | 0x64006400u) - z;
+        const half2 c = as_type<half2>(((u >> 8) & 0x000F000Fu) | 0x64006400u) - z;
+        const half2 e = as_type<half2>(((u >> 12) & 0x000F000Fu) | 0x64006400u) - z;
+        s0 = fma(float2(a), float2(xh[w][0]), s0);
+        s1 = fma(float2(b), float2(xh[w][1]), s1);
+        s0 = fma(float2(c), float2(xh[w][2]), s0);
+        s1 = fma(float2(e), float2(xh[w][3]), s1);
       }
-      acc[r] = fma(d, s - c, acc[r]);
+      acc[r] = fma(d, (s0.x + s0.y) + (s1.x + s1.y), acc[r]);
     }
   }
   for (uint r = 0; r < QV_R; ++r) acc[r] = simd_sum(acc[r]);
@@ -305,10 +282,9 @@ kernel void qgemv(device const uint4* W [[buffer(0)]], device const half* S [[bu
   else
     for (uint r = 0; r < QV_R; ++r) ((device float*)y)[r0 + r] = acc[r];
 }
-#define QGEMV1(name, epi, r, s, hc) template [[host_name(name)]] kernel void qgemv<epi, r, s, hc>(device const uint4*, device const half*, \
-    device const half*, device void*, constant Dims&, device const float*, uint, uint, uint);
-#define QGEMV(r, s) QGEMV1("qgemv_" #r "_" #s, 0, r, s, false) QGEMV1("qgemv_swiglu_" #r "_" #s, 1, r, s, false) QGEMV1("qgemv_f32_" #r "_" #s, 2, r, s, false) \
-                    QGEMV1("qgemv_c_" #r "_" #s, 0, r, s, true) QGEMV1("qgemv_c_swiglu_" #r "_" #s, 1, r, s, true) QGEMV1("qgemv_c_f32_" #r "_" #s, 2, r, s, true)
+#define QGEMV1(name, epi, r, s) template [[host_name(name)]] kernel void qgemv<epi, r, s>(device const uint4*, device const half*, \
+    device const half*, device void*, constant Dims&, uint, uint, uint);
+#define QGEMV(r, s) QGEMV1("qgemv_" #r "_" #s, 0, r, s) QGEMV1("qgemv_swiglu_" #r "_" #s, 1, r, s) QGEMV1("qgemv_f32_" #r "_" #s, 2, r, s)
 QGEMV(2, 4)
 
 // Split-K version for few rows with long K (w2: 2048 x 7680): the S simdgroups of a threadgroup
@@ -320,29 +296,34 @@ kernel void qgemv_k(device const uint4* W [[buffer(0)]], device const half* S_ [
   threadgroup float part[S][R];
   const uint r0 = tg * R, ng = p.K / G;
   float acc[R] = {};
+  constexpr half z = 1032.0h;  // 1024 + the code's zero
   for (uint g = sg * 32 + lane; g < ng; g += 32 * S) {
     device const half4* xp = (device const half4*)(x + g * G);
-    float2 xe[4][2], xo[4][2];
-    float se = 0, so = 0;
+    half2 xh[4][4];
     for (uint w = 0; w < 4; ++w) {  // word w (repack_q4): codes 4w .. 4w + 3, then 4w + 16 .. 4w + 19
-      const float4 a = float4(xp[w]), b = float4(xp[w + 4]);
-      xe[w][0] = float2(a.x, b.x), xe[w][1] = float2(a.z, b.z);
-      xo[w][0] = float2(a.y, b.y) * (1.0f / 16), xo[w][1] = float2(a.w, b.w) * (1.0f / 16);
-      se += a.x + a.z + b.x + b.z;
-      so += a.y + a.w + b.y + b.w;
+      const half4 a = xp[w], b = xp[w + 4];
+      xh[w][0] = half2(a.x, b.x);
+      xh[w][1] = half2(a.y, b.y);
+      xh[w][2] = half2(a.z, b.z);
+      xh[w][3] = half2(a.w, b.w);
     }
-    const float c = fma(1032.0f, se, 72.0f * so);
     for (uint r = 0; r < R; ++r) {
       const size_t row = r0 + r;
       const uint4 v = W[row * ng + g];
-      const float d = S_[row * ng + g];
-      float s = 0;
+      const float d = float(S_[row * ng + g]);
+      float2 s0 = 0, s1 = 0;
       for (uint w = 0; w < 4; ++w) {
-        const uint u = v[w], u8 = u >> 8;
-        s += dot(nib(u, 0x000F000Fu), xe[w][0]) + dot(nib(u, 0x00F000F0u), xo[w][0]) +
-             dot(nib(u8, 0x000F000Fu), xe[w][1]) + dot(nib(u8, 0x00F000F0u), xo[w][1]);
+        const uint u = v[w];
+        const half2 a = as_type<half2>((u & 0x000F000Fu) | 0x64006400u) - z;
+        const half2 b = as_type<half2>(((u >> 4) & 0x000F000Fu) | 0x64006400u) - z;
+        const half2 c = as_type<half2>(((u >> 8) & 0x000F000Fu) | 0x64006400u) - z;
+        const half2 e = as_type<half2>(((u >> 12) & 0x000F000Fu) | 0x64006400u) - z;
+        s0 = fma(float2(a), float2(xh[w][0]), s0);
+        s1 = fma(float2(b), float2(xh[w][1]), s1);
+        s0 = fma(float2(c), float2(xh[w][2]), s0);
+        s1 = fma(float2(e), float2(xh[w][3]), s1);
       }
-      acc[r] = fma(d, s - c, acc[r]);
+      acc[r] = fma(d, (s0.x + s0.y) + (s1.x + s1.y), acc[r]);
     }
   }
   for (uint r = 0; r < R; ++r) {
