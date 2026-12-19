@@ -527,20 +527,26 @@ kernel void attn_dec(device const half* Q [[buffer(0)]], device const half* Kc [
   }
 }
 
-// O[head][d] = gate * sum_s 2^(m_s - m) Op_s / sum_s 2^(m_s - m) l_s. Threadgroup per head, D threads.
+// O[head][d] = gate * sum_s 2^(m_s - m) Op_s / sum_s 2^(m_s - m) l_s. One simdgroup per head:
+// lane l computes split l's weight (1 exp2/split) and merges dims 4l .. 4l + 3 via coalesced float4 loads.
 kernel void attn_merge(device const float* Op [[buffer(0)]], device const float2* ML [[buffer(1)]], device const half* qkvg [[buffer(2)]],
                        device half* O [[buffer(3)]], constant Dims& p [[buffer(4)]], uint head [[threadgroup_position_in_grid]],
-                       uint d [[thread_index_in_threadgroup]]) {
-  float mx = -INFINITY;
-  for (uint s = 0; s < p.nsplit; ++s) mx = max(mx, ML[s * p.Hq + head].x);
-  float den = 0, num = 0;
-  for (uint s = 0; s < p.nsplit; ++s) {
-    const float2 ml = ML[s * p.Hq + head];
-    const float w = ml.x == -INFINITY ? 0.0f : exp2(ml.x - mx);
-    den += w * ml.y;
-    num += w * Op[(size_t(s) * p.Hq + head) * AD + d];
+                       uint lane [[thread_index_in_simdgroup]]) {
+  const float2 ml = lane < p.nsplit ? ML[lane * p.Hq + head] : float2(-INFINITY, 0.0f);
+  const float mx = simd_max(ml.x);
+  const bool ok = ml.x != -INFINITY;
+  const float w = ok ? exp2(ml.x - mx) : 0.0f;
+  const float den = simd_sum(w * ml.y);
+  uint mask = uint(simd_vote::vote_t(simd_ballot(ok)));
+  float4 num = 0;
+  while (mask) {
+    const uint s = ctz(mask);
+    mask &= mask - 1;
+    const float ws = simd_shuffle(w, s);
+    num += ws * ((device const float4*)(Op + (size_t(s) * p.Hq + head) * AD))[lane];
   }
-  O[head * AD + d] = half(num / den * sigmoid(float(qkvg[(p.Hq + 2 * p.Hkv) * AD + head])));
+  const float gate = sigmoid(float(qkvg[(p.Hq + 2 * p.Hkv) * AD + head]));
+  ((device half4*)(O + head * AD))[lane] = half4(num / den * gate);
 }
 
 // ---------------------------------------------------------------- greedy argmax
@@ -1081,8 +1087,16 @@ kernel void attn_verify_sg(device const half* Q [[buffer(0)]], device half* Kc [
   const uint split = tg.x, hk = tg.y, pos0 = pos0_of(p, st), G4 = p.Hq / p.Hkv, rows = G4 * p.M, r0 = sg * SR;
   if (r0 >= rows) return;
   const uint kb = vkeys_begin(p, pos0), ke = vkeys_end(p, pos0);
-  const uint KS = ((ke - kb + p.nsplit - 1) / p.nsplit + 31) / 32 * 32;
-  const uint s0 = kb + split * KS, s1 = min(s0 + KS, ke);
+  const uint blocks = (ke - kb + 31) / 32;
+  const uint first = split * blocks / p.nsplit, last = (split + 1) * blocks / p.nsplit;
+  const uint s0 = kb + first * 32, s1 = min(kb + last * 32, ke);
+  // lane pair (2 rr, 2 rr + 1) handles row r0 + rr, keys j = half * 16 .. + 15
+  const uint rr = lane / 2, hf = lane % 2, r = r0 + rr;
+  if (first >= last && p.nsplit > 1) {
+    const size_t base = (size_t(split) * p.Hkv + hk) * QGS;
+    if (hf == 0) ML[base + r] = float2(-INFINITY, 0.0f);
+    return;
+  }
   const float qscale = LOG2E * rsqrt(float(AD));
   using QT = tensor<device half, extents<int32_t, AD, SR>, tensor_inline>;
   using KT = tensor<device half, extents<int32_t, AD, 32>, tensor_inline>;
@@ -1099,8 +1113,6 @@ kernel void attn_verify_sg(device const half* Q [[buffer(0)]], device half* Kc [
   auto cO2 = pv.template get_destination_cooperative_tensor<PT, VT, float>();  // dims AD / 2 ..
   for (uint16_t i = 0; i < cO.get_capacity(); ++i)
     if (cO.is_valid_element(i)) cO[i] = 0, cO2[i] = 0;
-  // lane pair (2 rr, 2 rr + 1) handles row r0 + rr, keys j = half * 16 .. + 15
-  const uint rr = lane / 2, hf = lane % 2, r = r0 + rr;
   const uint tok = min(r / G4, p.M - 1), dep = p.tree ? uint(tr[TR_DEPTH + tok]) : tok;
   const uint anc = p.draft ? 0xFFFFFFFFu : p.tree ? uint(tr[TR_ANC + tok]) : (2u << tok) - 1, qpos = pos0 + dep;
   float m_r = -INFINITY, l_r = 0;
@@ -1113,12 +1125,20 @@ kernel void attn_verify_sg(device const half* Q [[buffer(0)]], device half* Kc [
       qk.run(tQd, tK, tS);
     }
     simdgroup_barrier(mem_flags::mem_threadgroup);
+    const bool full_block = r < rows && k0 + 32 <= pos0 && k0 + 32 <= s1 && (!p.window || k0 + p.window > qpos);
     float mx = -INFINITY, sc[16];
-    for (uint j = 0; j < 16; ++j) {
-      const uint kk = hf * 16 + j, kp = k0 + kk;
-      const bool ok = r < rows && kp < s1 && (kp < pos0 ? (!p.window || kp + p.window > qpos) : bool(anc >> (kp - pos0) & 1));
-      sc[j] = ok ? sS[sg][rr * 32 + kk] * qscale : -INFINITY;
-      mx = max(mx, sc[j]);
+    if (full_block) {
+      for (uint j = 0; j < 16; ++j) {
+        sc[j] = sS[sg][rr * 32 + hf * 16 + j] * qscale;
+        mx = max(mx, sc[j]);
+      }
+    } else {
+      for (uint j = 0; j < 16; ++j) {
+        const uint kk = hf * 16 + j, kp = k0 + kk;
+        const bool ok = r < rows && kp < s1 && (kp < pos0 ? (!p.window || kp + p.window > qpos) : bool(anc >> (kp - pos0) & 1));
+        sc[j] = ok ? sS[sg][rr * 32 + kk] * qscale : -INFINITY;
+        mx = max(mx, sc[j]);
+      }
     }
     mx = max(mx, simd_shuffle_xor(mx, 1));
     const float m_new = max(m_r, mx), base = m_new == -INFINITY ? 0.0f : m_new, alpha = exp2(m_r - base);
@@ -1132,11 +1152,13 @@ kernel void attn_verify_sg(device const half* Q [[buffer(0)]], device half* Kc [
     l_r = l_r * alpha + sum, m_r = m_new;
     if (hf == 0) sA[sg][rr] = alpha;
     simdgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint16_t i = 0; i < cO.get_capacity(); ++i)
-      if (cO.is_valid_element(i)) {
-        const float a = sA[sg][cO.get_multidimensional_index(i)[1]];
-        cO[i] *= a, cO2[i] *= a;
-      }
+    if (!simd_all(alpha == 1.0f)) {
+      for (uint16_t i = 0; i < cO.get_capacity(); ++i)
+        if (cO.is_valid_element(i)) {
+          const float a = sA[sg][cO.get_multidimensional_index(i)[1]];
+          cO[i] *= a, cO2[i] *= a;
+        }
+    }
     PT tP(sP[sg], extents<int32_t, 32, SR>());
     VT tV((device half*)vbase + size_t(k0) * AD, extents<int32_t, AD / 2, 32>(), array<int32_t, 2>{1, int32_t(AD)});
     pv.run(tP, tV, cO);
@@ -1180,24 +1202,33 @@ kernel void attn_verify_sg(device const half* Q [[buffer(0)]], device half* Kc [
     ST_PARAM_T, device const uint4*, uint2, uint, uint, uint);
 ATTNVSG("attn_verify_sg", 4) ATTNVSG("attn_verify_sg8", 8)
 
-// O[t][head][d] = gate * merge of the splits' (O, m, l) for row (t, head). Grid M * Hq, D threads.
+// O[t][head][d] = gate * merge of the splits' (O, m, l) for row (t, head). 4 rows per 128-thread TG
+// (1 simdgroup per row: 1 exp2/split via simd_shuffle, coalesced half4 Op loads, zero TG mem/barriers).
 // Dims.draft: no gate.
 kernel void attn_merge_v(device const half* Op [[buffer(0)]], device const float2* ML [[buffer(1)]], device const half* qkvg [[buffer(2)]],
-                         device half* O [[buffer(3)]], constant Dims& p [[buffer(4)]], PF_PARAM, uint i [[threadgroup_position_in_grid]],
-                         uint d [[thread_index_in_threadgroup]]) {
-  if (i >= p.M * p.Hq) { prefetch(pf, p, i - p.M * p.Hq, d, AD, O); return; }
+                         device half* O [[buffer(3)]], constant Dims& p [[buffer(4)]], PF_PARAM, uint tg [[threadgroup_position_in_grid]],
+                         uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
+                         uint tid [[thread_index_in_threadgroup]]) {
+  const uint n_rows = p.M * p.Hq, row_tgs = (n_rows + 3) / 4;
+  if (tg >= row_tgs) { prefetch(pf, p, tg - row_tgs, tid, 128, O); return; }
+  const uint i = tg * 4 + sg;
+  if (i >= n_rows) return;
   const uint G4 = p.Hq / p.Hkv, t = i / p.Hq, head = i % p.Hq, hk = head / G4, r = t * G4 + head % G4;
-  float mx = -INFINITY;
-  for (uint s = 0; s < p.nsplit; ++s) mx = max(mx, ML[(s * p.Hkv + hk) * QGS + r].x);
-  float den = 0, num = 0;
-  for (uint s = 0; s < p.nsplit; ++s) {
-    const float2 ml = ML[(s * p.Hkv + hk) * QGS + r];
-    const float w = ml.x == -INFINITY ? 0.0f : exp2(ml.x - mx);
-    den += w * ml.y;
-    num += w * float(Op[((size_t(s) * p.Hkv + hk) * QGS + r) * AD + d]);
+  const float2 ml = lane < p.nsplit ? ML[(lane * p.Hkv + hk) * QGS + r] : float2(-INFINITY, 0.0f);
+  const float mx = simd_max(ml.x);
+  const bool ok = ml.x != -INFINITY;
+  const float w = ok ? exp2(ml.x - mx) : 0.0f;
+  const float den = simd_sum(w * ml.y);
+  uint mask = uint(simd_vote::vote_t(simd_ballot(ok)));
+  float4 num = 0;
+  while (mask) {
+    const uint s = ctz(mask);
+    mask &= mask - 1;
+    const float ws = simd_shuffle(w, s);
+    num += ws * float4(((device const half4*)(Op + ((size_t(s) * p.Hkv + hk) * QGS + r) * AD))[lane]);
   }
   const float gate = p.draft ? 1.0f : sigmoid(float(qkvg[size_t(t) * (p.Hq * AD + 2 * p.Hkv * AD + p.Hq) + (p.Hq + 2 * p.Hkv) * AD + head]));
-  O[(size_t(t) * p.Hq + head) * AD + d] = half(num / den * gate);
+  ((device half4*)(O + (size_t(t) * p.Hq + head) * AD))[lane] = half4(num / den * gate);
 }
 
 // ---------------------------------------------------------------- the drafter's context and RoPE

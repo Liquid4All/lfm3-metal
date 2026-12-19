@@ -575,19 +575,19 @@ struct Engine {
           const int extra = pf_take(d, 2, 16 << 10);
           set(e, "attn_merge_v", {{Op, 0}, {ML, 0}, {qkvg, 0}, {att, 0}}, d);
           pf_bind(e);
-          go(e, MTLSizeMake(M * m.Hq + extra, 1, 1), MTLSizeMake(D, 1, 1));
+          go(e, MTLSizeMake((M * m.Hq + 3) / 4 + extra, 1, 1), MTLSizeMake(128, 1, 1));
           }
         } else if (M > 1) {  // prefill: flash attention on the tensor units
           set(e, "attn_prefill", {{Q, 0}, {kvK, kc[l]}, {kvV, kc[l]}, {qkvg, 0}, {att, 0}}, d);
           go(e, MTLSizeMake((M + 31) / 32, m.Hq, 1), MTLSizeMake(64, 1, 1));
         } else {  // decode: split keys, then the merge
           const int lk = full ? pos0 + 1 : std::min(pos0 + 1, m.window);
-          d.nsplit = std::clamp((lk + split_keys - 1) / split_keys, 1, MAX_SPLIT);
+          d.nsplit = std::clamp((lk + split_keys - 1) / split_keys, 1, 16);
           set(e, "attn_dec", {{Q, 0}, {kvK, kc[l]}, {kvV, kc[l]}, {Op, 0}, {ML, 0}, {qkvg, 0}, {att, 0}}, d);
           go(e, MTLSizeMake(d.nsplit, m.Hkv, 1), MTLSizeMake(256, 1, 1));
           if (d.nsplit > 1) {
             set(e, "attn_merge", {{Op, 0}, {ML, 0}, {qkvg, 0}, {att, 0}}, d);
-            go(e, MTLSizeMake(m.Hq, 1, 1), MTLSizeMake(D, 1, 1));
+            go(e, MTLSizeMake(m.Hq, 1, 1), MTLSizeMake(32, 1, 1));
           }
         }
         matmul(e, m, P + "o_proj", att, 0, o, M, H, m.Hq * D);
@@ -800,7 +800,7 @@ struct Engine {
         const int ex = pf_take(da, 2, 16 << 10);
         set(e, "attn_merge_v", {{Op, 0}, {ML, 0}, {qkvg, 0}, {att, 0}}, da);
         pf_bind(e);
-        go(e, MTLSizeMake(B * dm.Hq + ex, 1, 1), MTLSizeMake(D, 1, 1));
+        go(e, MTLSizeMake((B * dm.Hq + 3) / 4 + ex, 1, 1), MTLSizeMake(128, 1, 1));
       }
       matmul(e, dm, P + "o_proj", att, 0, o, B, H, dm.Hq * D);
       conv_out_norm(P + "aconv", P + "post_norm"), conv_in(P + "mconv");
