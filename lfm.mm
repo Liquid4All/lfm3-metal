@@ -235,9 +235,11 @@ struct Engine {
   float s_temp = 0, s_pen = 1;
   int s_top_k = 50;
   unsigned s_seed = 0;
+  int vr = VMAX;  // rows of verify-only scratch (logits, lo, part, cand)
   void set_sampling(float T, int top_k, unsigned seed, float pen) {
     s_temp = T > 0 ? T : 0, s_top_k = std::clamp(top_k, 1, int(SK)), s_seed = seed, s_pen = pen > 0 ? pen : 1;
     sampling = s_temp > 0 || s_pen != 1;
+    if (sampling && !cand) cand = alloc(size_t(vr) * 131072 * 8);
     write_sampling();
   }
   void write_sampling() {  // into the cycle state (again after anything clears it)
@@ -263,7 +265,9 @@ struct Engine {
     if (!k[key]) die("pipeline " + name);
   }
 
-  Engine(const char* path, int ctx, int mmax, const char* draft = nullptr) {
+  Engine(const char* path, int ctx, int mmax, const char* draft = nullptr, int nodes_ = 15) {
+    nodes = nodes_;
+    vr = draft ? nodes + 1 : 1;
     dev = MTLCreateSystemDefaultDevice();
     q = [dev newCommandQueue];
     if (![dev supportsFamily:MTLGPUFamilyApple10])  // (the M5 family's GPU: the tensor units the matrix kernels use)
@@ -321,12 +325,11 @@ struct Engine {
       pipeline(lib, name, name);
     Lmax = ctx + 64;  // keys are read in blocks of up to 32 past the last position
     QKVG = m.Hq * m.D + 2 * m.Hkv * m.D + m.Hq;
-    const size_t R = (std::max(mmax, VMAX) + 255) / 256 * 256;  // rows of the activation buffers (prefill tiles of up to 256 rows)
-    h = alloc(R * m.H * 4), x = alloc(R * m.H * 2), bcx = alloc(R * 3 * m.H * 2), y = alloc(R * m.H * 2), o = alloc(R * m.H * 2);
+    const size_t R = (std::max(mmax, VMAX) + 63) / 64 * 64;  // rows of activation buffers (multiple of 64 for TM=64 tiles)
+    h = alloc(R * m.H * 4), x = alloc((R + 16) * m.H * 2), bcx = alloc(R * 3 * m.H * 2), y = alloc(R * m.H * 2), o = alloc(R * m.H * 2);
     qkvg = alloc(R * QKVG * 2), Q = alloc(R * m.Hq * m.D * 2), att = alloc(R * m.Hq * m.D * 2), ff = alloc(R * m.I * 2);
-    logits = alloc(size_t(VMAX) * m.V * 4), part = alloc(size_t(VMAX) * (m.V / HC + 1) * 8), tokens = alloc(size_t(ctx + 16) * 4);
-    xnb = alloc(R * 4), lo = alloc(size_t(VMAX) * (m.V / 32 + 1) * 16), hb = alloc(VMAX * 8);
-    Op = alloc(size_t(MAX_SPLIT) * m.Hkv * 4 * VMAX * m.D * 4), ML = alloc(size_t(MAX_SPLIT) * m.Hkv * 4 * VMAX * 8);  // (verify layout; holds decode's)
+    logits = alloc(size_t(vr) * m.V * 4), part = alloc(size_t(vr) * (m.V / HC + 1) * 8), tokens = alloc(size_t(ctx + 16) * 4);
+    xnb = alloc(R * 4), lo = alloc(size_t(vr) * (m.V / 32 + 1) * 16), hb = alloc(VMAX * 8);
     for (int l = 0; l < m.L; ++l) {
       const bool attn = m.types[l] != 'c';
       kc.push_back(attn ? size_t(nattn) * m.Hkv * Lmax * m.D * 2 : 0);
@@ -334,24 +337,24 @@ struct Engine {
       ci.push_back(attn ? -1 : nconv++);
     }
     kvK = alloc(size_t(nattn) * m.Hkv * Lmax * m.D * 2), kvV = alloc(size_t(nattn) * m.Hkv * Lmax * m.D * 2);
-    cstate = alloc(size_t(nconv) * 6 * m.H * 2), cgated = alloc(size_t(nconv) * VMAX * m.H * 2);
+    cstate = alloc(size_t(nconv) * 6 * m.H * 2), cgated = draft ? alloc(size_t(nconv) * VMAX * m.H * 2) : nil;
     vout = alloc(VMAX * 4), st = alloc(64 * 4), tr = alloc(3 * VMAX * 4);
     hmode = alloc(32 * 4), cest = alloc(VMAX * 4);
-    cand = alloc(size_t(VMAX) * 131072 * 8), ccnt = alloc(VMAX * 4), lo32 = alloc(size_t(VMAX) * (m.V / 32 + 1) * 16);  // (CAPC in lfm.metal)
+    ccnt = alloc(VMAX * 4), lo32 = alloc(size_t(m.V / 32 + 1) * 16);  // cand allocated lazily in set_sampling
     pf_sink = alloc(4);
     sdp = alloc(VMAX * SK * 4), sdt = alloc(VMAX * SK * 4);
     int* ct = (int*)tr.contents;
     for (int r = 0; r < VMAX && !draft; ++r) ct[r] = r - 1, ct[TR_DEPTH + r] = r, ct[TR_ANC + r] = int((2u << r) - 1);
-    repack(m);
+    repack(m, /*need_wq=*/!draft, /*need_wt=*/bool(draft));
     for (int l = 0; l < m.L; ++l) {
       const std::string P = "L" + std::to_string(l) + ".";
       for (const char* w : m.types[l] == 'c' ? std::initializer_list<const char*>{"in_proj", "out_proj", "w13", "w2"}
                                              : std::initializer_list<const char*>{"qkvg", "o_proj", "w13", "w2"}) {
-        decode_pf_plan.push_back(make_pf_range_q(m, P + w));
-        verify_pf_plan.push_back(make_pf_range(m, P + w));
+        if (m.wq) decode_pf_plan.push_back(make_pf_range_q(m, P + w));
+        if (m.wt) verify_pf_plan.push_back(make_pf_range(m, P + w));
       }
     }
-    decode_pf_plan.push_back(make_pf_range_q(m, "head"));
+    if (m.wq) decode_pf_plan.push_back(make_pf_range_q(m, "head"));
     if (draft) {
       dm = load(dev, draft);
       if (dm.cfg["kind"] != "draft" || dm.cfg["arch"] != "dflash2" || dm.H != m.H || dm.V != m.V || dm.D != 128 || dm.group != 32 ||
@@ -375,8 +378,12 @@ struct Engine {
       dkc = alloc(VMAX * 4 * (m.H / 16) * 2), dxc = alloc(VMAX * m.H * 2);
       dhp = alloc(VMAX * dm.i("sel_rank") * 2), dcand = alloc(VMAX * 16 * 4), dcu = alloc(VMAX * 16 * 4), dcm = alloc(VMAX * 4);
       dlp = alloc(VMAX * 16 * 16 * 4);
-      repack(dm);
+      repack(dm, /*need_wq=*/false, /*need_wt=*/true);
     }
+    Op = alloc(std::max(size_t(MAX_SPLIT) * m.Hq * m.D * 4,
+                        draft ? size_t(MAX_SPLIT) * std::max(m.Hkv, dm.Hkv) * 4 * VMAX * m.D * 2 : 0));
+    ML = alloc(std::max(size_t(MAX_SPLIT) * m.Hq * 8,
+                        draft ? size_t(MAX_SPLIT) * std::max(m.Hkv, dm.Hkv) * 4 * VMAX * 8 : 0));
   }
 
   // The N (rows) of an int4 matrix
@@ -393,46 +400,52 @@ struct Engine {
     die("unknown int4 matrix " + name);
   }
 
-  // Every int4 matrix's codes into mm.wq, in the repacked order (repack_q4 in lfm.metal), and the tile-major copy
-  // (repack_tile).
-  void repack(Model& mm) {
-    size_t total = 0;
-    for (auto& [name, off] : mm.off)
-      if (mm.q4(name)) mm.qoff[name] = total, total += (mm.bytes.at(name) + 255) / 256 * 256;
-    mm.wq = [dev newBufferWithLength:total options:MTLResourceStorageModePrivate];
-    if (!mm.wq) die("out of memory");
+  // Every int4 matrix's codes into mm.wq (repack_q4, when need_wq) and/or tile-major interleaved copy into mm.wt
+  // (repack_tile directly from mm.buf, when need_wt).
+  void repack(Model& mm, bool need_wq = true, bool need_wt = true) {
+    if (!need_wq && !need_wt) return;
     id<MTLCommandBuffer> cb = [q commandBuffer];
     id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
-    [e setComputePipelineState:k["repack_q4"]];
-    for (auto& [name, o] : mm.qoff) {
-      const uint32_t n = uint32_t(mm.bytes.at(name) / 16);
-      [e setBuffer:mm.buf offset:mm.at(name) atIndex:0];
-      [e setBuffer:mm.wq offset:o atIndex:1];
-      [e setBytes:&n length:4 atIndex:2];
-      [e dispatchThreads:MTLSizeMake(n, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    if (need_wq) {
+      size_t total = 0;
+      for (auto& [name, off] : mm.off)
+        if (mm.q4(name)) mm.qoff[name] = total, total += (mm.bytes.at(name) + 255) / 256 * 256;
+      mm.wq = [dev newBufferWithLength:total options:MTLResourceStorageModePrivate];
+      if (!mm.wq) die("out of memory");
+      [e setComputePipelineState:k["repack_q4"]];
+      for (auto& [name, o] : mm.qoff) {
+        const uint32_t n = uint32_t(mm.bytes.at(name) / 16);
+        [e setBuffer:mm.buf offset:mm.at(name) atIndex:0];
+        [e setBuffer:mm.wq offset:o atIndex:1];
+        [e setBytes:&n length:4 atIndex:2];
+        [e dispatchThreads:MTLSizeMake(n, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+      }
     }
-    // the tile-major interleaved copy: per 32-row tile and pair of groups, 1152 bytes (2 x 512B codes + 128B paired half2 scales)
-    size_t tw = 0;
-    std::map<std::string, std::pair<uint32_t, uint32_t>> nk;  // rows, groups per row
-    for (auto& [name, o] : mm.qoff) {
-      const size_t groups = mm.bytes.at(name + ".scales") / 2;  // rows x groups per row
-      const uint32_t ng = uint32_t(kdim(mm, name) / 32);
-      if (ng % 2) die("repack_tile requires even group count: " + name);
-      const uint32_t N = uint32_t(groups / ng), tiles = (N + 31) / 32;
-      nk[name] = {N, ng};
-      mm.toff[name] = tw;
-      tw += size_t(tiles) * (ng / 2) * 1152;
-    }
-    mm.wt = [dev newBufferWithLength:tw options:MTLResourceStorageModePrivate];
-    if (!mm.wt) die("out of memory");
-    [e setComputePipelineState:k["repack_tile"]];
-    for (auto& [name, o] : mm.qoff) {
-      const uint32_t v[2] = {nk[name].first, nk[name].second};
-      [e setBuffer:mm.wq offset:o atIndex:0];
-      [e setBuffer:mm.buf offset:mm.at(name + ".scales") atIndex:1];
-      [e setBuffer:mm.wt offset:mm.toff[name] atIndex:2];
-      [e setBytes:v length:8 atIndex:3];
-      [e dispatchThreadgroups:MTLSizeMake((v[0] + 31) / 32, v[1] / 2, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+    if (need_wt) {
+      // the tile-major interleaved copy: per 32-row tile and pair of groups, 1152 bytes (2 x 512B codes + 128B paired half2 scales)
+      size_t tw = 0;
+      std::map<std::string, std::pair<uint32_t, uint32_t>> nk;  // rows, groups per row
+      for (auto& [name, off] : mm.off) {
+        if (!mm.q4(name)) continue;
+        const size_t groups = mm.bytes.at(name + ".scales") / 2;  // rows x groups per row
+        const uint32_t ng = uint32_t(kdim(mm, name) / 32);
+        if (ng % 2) die("repack_tile requires even group count: " + name);
+        const uint32_t N = uint32_t(groups / ng), tiles = (N + 31) / 32;
+        nk[name] = {N, ng};
+        mm.toff[name] = tw;
+        tw += size_t(tiles) * (ng / 2) * 1152;
+      }
+      mm.wt = [dev newBufferWithLength:tw options:MTLResourceStorageModePrivate];
+      if (!mm.wt) die("out of memory");
+      [e setComputePipelineState:k["repack_tile"]];
+      for (auto& [name, sz] : nk) {
+        const uint32_t v[2] = {sz.first, sz.second};
+        [e setBuffer:mm.buf offset:mm.at(name) atIndex:0];
+        [e setBuffer:mm.buf offset:mm.at(name + ".scales") atIndex:1];
+        [e setBuffer:mm.wt offset:mm.toff[name] atIndex:2];
+        [e setBytes:v length:8 atIndex:3];
+        [e dispatchThreadgroups:MTLSizeMake((v[0] + 31) / 32, v[1] / 2, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+      }
     }
     [e endEncoding];
     [cb commit];
@@ -470,9 +483,10 @@ struct Engine {
       return;
     }
     pf_drop(w);
-    const std::pair<id<MTLBuffer>, size_t> wb{mm.wq, mm.qoff.at(w)}, sb{mm.buf, mm.at(w + ".scales")};
+    const std::pair<id<MTLBuffer>, size_t> sb{mm.buf, mm.at(w + ".scales")};
     Dims d = dims(N, K, 0, M);
-    if (M == 1) {
+    if (M == 1 && mm.wq) {
+      const std::pair<id<MTLBuffer>, size_t> wb{mm.wq, mm.qoff.at(w)};
       if (N <= 2048 && K > 2048 && strcmp(epi, "_f32")) {
         set(e, (std::string("qgemv_k") + epi).c_str(), {wb, sb, {in, in_off}, {out, 0}}, d);
         go(e, MTLSizeMake(N / qk_r, 1, 1), MTLSizeMake(32 * qk_s, 1, 1));
@@ -480,7 +494,7 @@ struct Engine {
         set(e, (std::string("qgemv") + epi).c_str(), {wb, sb, {in, in_off}, {out, 0}}, d);
         go(e, MTLSizeMake(N / (qv_r * qv_s), 1, 1), MTLSizeMake(32 * qv_s, 1, 1));
       }
-    } else if (M <= 16) {
+    } else if (M <= 16 && mm.wt) {
       const bool wd = N >= 6144 && strcmp(epi, "_conv");
       set(e, (std::string("qgemm_vk") + (wd ? "_wide" : "") + epi).c_str(), {{in, in_off}, {mm.wt, mm.toff.at(w)}, {out, out_off}}, d);
       if (!strcmp(epi, "_conv")) {  // DFlash2: the base kernel and the conv'd input (buffers 4, 6)
@@ -488,13 +502,14 @@ struct Engine {
         [e setBuffer:dxc offset:0 atIndex:6];
       }
       go(e, MTLSizeMake(1, (N + vk_t[wd] - 1) / vk_t[wd], 1), MTLSizeMake(32 * vk_s[wd], 1, 1));
-    } else if (M <= pm_max && (strcmp(epi, "_f32") || (f32w && M <= 32))) {  // a short prompt: split-K tiles of 32 or 64 rows
+    } else if (mm.wt && (!mm.wq || M <= pm_max) && (strcmp(epi, "_f32") || (f32w && M <= 32))) {  // tile-major split-K GEMM (32 or 64 rows)
       const bool wd = N > 8192;
       const int tm = M <= pm_t32 || f32w ? 32 : 64;
       set(e, ("qgemm_vk_m" + std::to_string(tm) + (wd ? "_wide" : "") + epi).c_str(), {{in, in_off}, {mm.wt, mm.toff.at(w)}, {out, out_off}}, d);
       go(e, MTLSizeMake((M + tm - 1) / tm, (N + 31) / 32, 1), MTLSizeMake(32 * (f32w ? head32_s : pm_s[(tm == 64) * 2 + wd]), 1, 1));
     } else {
       if (in_off || !strcmp(epi, "_f32")) die("prefill GEMM: no input offset or float output");
+      const std::pair<id<MTLBuffer>, size_t> wb{mm.wq, mm.qoff.at(w)};
       const bool wide = N >= 8192;
       const int tm = wide ? 64 : 32;
       set(e, (std::string(wide ? "qgemm_wide" : "qgemm") + epi).c_str(), {{in, 0}, wb, sb, {out, 0}}, d);
@@ -526,10 +541,10 @@ struct Engine {
     forward_body(e, M, pos0, verify);
   }
   void forward_prep(int M, bool verify) {
-    pf_on = verify || M == 1;
+    pf_on = verify || (M == 1 && m.wq);
     if (!verify || !cyc) pfq.clear();
     if (verify && pfq.empty()) plan_verify();
-    else if (!verify && M == 1) plan_decode();
+    else if (!verify && M == 1 && m.wq) plan_decode();
   }
   void plan_decode() {
     for (const auto& r : decode_pf_plan) pfq.push_back({r.w, m.wq, r.off, r.len});
@@ -958,12 +973,12 @@ int main(int argc, char** argv) {
     if (prompt.empty()) die("no prompt");
     const int P = int(prompt.size());
     ctx = std::max(ctx, P + n + 64);
-    Engine eng(argv[1], ctx, std::max(P, 64), draft);
-    if (use_tree != eng.spec) die("a drafter runs with --tree, and --tree needs --draft");
-    eng.tree = use_tree, eng.nodes = nodes;
     if (nodes < 1 || nodes > VMAX - 1) die("--nodes N: 1 .. " + std::to_string(VMAX - 1));
     if ((temp > 0 || rep_pen != 1) && nodes > 15) die("sampling: a tree of at most 15 nodes (--nodes)");
     if (temp < 0 || top_k < 1 || top_k > Engine::SK || rep_pen <= 0) die("--temp T >= 0, --top-k 1 .. 64, --repeat-penalty P > 0");
+    Engine eng(argv[1], ctx, std::max(P, 64), draft, nodes);
+    if (use_tree != eng.spec) die("a drafter runs with --tree, and --tree needs --draft");
+    eng.tree = use_tree;
     eng.set_sampling(temp, top_k, seed, rep_pen);
     // Pictures (vision.h): the vision tower on the engine's queue; the pictures in prompt order, each taking the
     // next (hb / 32) (wb / 32) <|image|> rows of the prompt, whose embeddings are its features

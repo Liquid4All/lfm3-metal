@@ -199,11 +199,19 @@ kernel void repack_tile(device const uint* src [[buffer(0)]], device const half*
   const auto i0 = bT.get_multidimensional_index(uint16_t(0));
   const uint kw = uint(i0[0]) / 4, noff = uint(i0[1]), N = nk.x, ng = nk.y, ng2 = ng / 2, tile = tg.x, gp = tg.y;
   const uint g0 = gp * 2, g1 = g0 + 1;
+  const uint kw_hi = kw >> 1, sh = 16u * (kw & 1u);
+  auto raw_word = [&](uint row, uint g) -> uint {
+    if (row >= N) return 0u;
+    const size_t b = (size_t(row) * ng + g) * 4;
+    const uint lo = (src[b + kw_hi] >> sh) & 0xFFFFu;
+    const uint hi = (src[b + 2 + kw_hi] >> sh) & 0xFFFFu;
+    return lo | (hi << 16);
+  };
   uint4 w0, w1;
   for (uint j = 0; j < 4; ++j) {
     const uint row = tile * 32 + noff + 8 * j;
-    w0[j] = row < N ? src[(size_t(row) * ng + g0) * 4 + kw] : 0u;
-    w1[j] = row < N ? src[(size_t(row) * ng + g1) * 4 + kw] : 0u;
+    w0[j] = raw_word(row, g0);
+    w1[j] = raw_word(row, g1);
   }
   const size_t base = (size_t(tile) * ng2 + gp) * 72;
   dst[base + l] = w0;
