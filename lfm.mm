@@ -212,7 +212,7 @@ struct Engine {
   int hmode_rows = 0;
   void head_mode_reset(int rows) {  // (nothing queued) the screen first, the counters zero
     const uint32_t tiles = (m.V + 31) / 32, f = 0, s = 1;
-    const uint32_t g[15] = {s, s * tiles, s, s * rows, s, s, s * uint32_t((m.V + HC - 1) / HC), s, s, f, f * tiles, f, f * rows, f, f};
+    const uint32_t g[15] = {s, s * tiles, s, s * rows, s, s, s * uint32_t((m.V + HC - 1) / HC), s * rows, s, f, f * tiles, f, f * rows, f, f};
     memset(hmode.contents, 0, hmode.length);
     memcpy(hmode.contents, g, sizeof g);
     hmode_rows = rows;
@@ -698,14 +698,14 @@ struct Engine {
       [e setBuffer:cand offset:0 atIndex:6];
       [e setBuffer:cest offset:0 atIndex:7];
       [e setBuffer:ccnt offset:0 atIndex:8];
-      go(e, MTLSizeMake(nch, (rows + 15) / 16, 1), MTLSizeMake(HC, 1, 1));
+      go(e, MTLSizeMake(nch, rows, 1), MTLSizeMake(HC, 1, 1));
       sample(false);
       return;
     }
     set(e, "head_bound", {{lo, 0}, {x, xo}, {m.buf, m.at("embed")}, {hb, 0}}, db);
     go(e, MTLSizeMake(rows, 1, 1), MTLSizeMake(256, 1, 1));
     set(e, "head_rescore", {{logits, 0}, err, {hb, 0}, {m.buf, m.at("embed")}, {x, xo}, {part, 0}}, d);
-    go(e, MTLSizeMake(nch, (rows + 15) / 16, 1), MTLSizeMake(256, 1, 1));
+    go(e, MTLSizeMake(nch, rows, 1), MTLSizeMake(256, 1, 1));
     d.K = nch;
     set(e, "argmax_final", {{part, 0}, {verify ? vout : tokens, 0}}, d);
     go(e, MTLSizeMake(rows, 1, 1), MTLSizeMake(256, 1, 1));

@@ -638,128 +638,64 @@ kernel void head_bound(device const float4* lo [[buffer(0)]], device const half*
   }
 }
 
-// One threadgroup (8 simdgroups) per 256-row chunk across up to 16 verify rows: reads E once, deduplicates W[i]
-// across rows that pass lq + E ||x|| >= L, and writes each row's chunk best to part. Grid (nch, ceil(M/16)).
+// One threadgroup (8 simdgroups) per 256-row chunk per row: skips empty chunks, uses 1-row/SG fast path when n < 4
+// (avoiding 4x redundant dot products on sparse chunks), and 4-row/SG batching when n >= 4. Grid (nch, rows).
 kernel void head_rescore(device const float* lq [[buffer(0)]], device const half* E [[buffer(1)]], device const float2* hb [[buffer(2)]],
                          device const half* W [[buffer(3)]], device const half* x [[buffer(4)]], device float2* part [[buffer(5)]],
                          constant Dims& p [[buffer(6)]], uint2 gr [[threadgroup_position_in_grid]], uint t [[thread_index_in_threadgroup]],
                          uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
-  threadgroup float bv[8][16], s_L[16], s_rn[16];
-  threadgroup int bi[8][16];
+  threadgroup float bv[8];
+  threadgroup int bi[8];
   threadgroup uint list[HC + 4];
-  threadgroup ushort masks[HC + 4];
   threadgroup atomic_uint count;
   const uint g = gr.x, nch = (p.N + HC - 1) / HC;
-  const uint row0 = gr.y * 16u, nr_rows = min(16u, p.M - row0);
+  lq += size_t(gr.y) * p.N, x += size_t(gr.y) * p.K, part += size_t(gr.y) * nch;
+  const float L = hb[gr.y].x, r = hb[gr.y].y;
   const uint i = g * HC + t;
   if (t == 0u) atomic_store_explicit(&count, 0u, memory_order_relaxed);
-  if (t < nr_rows) {
-    const float2 h = hb[row0 + t];
-    s_L[t] = h.x;
-    s_rn[t] = h.y;
-  }
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  if (nr_rows == 1u) {
-    const float L = s_L[0], r = s_rn[0];
-    if (i < p.N && lq[size_t(row0) * p.N + i] + float(E[i]) * r >= L)
-      list[atomic_fetch_add_explicit(&count, 1u, memory_order_relaxed)] = i;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    const uint n = atomic_load_explicit(&count, memory_order_relaxed);
-    if (n == 0u) {
-      if (t == 0u) part[size_t(row0) * nch + g] = float2(-INFINITY, as_type<float>(0));
-      return;
-    }
-    device const half* xr = x + size_t(row0) * p.K;
-    float best = -INFINITY;
-    int idx = 0;
-    if (n < 4u) {
-      if (sg < n) {
-        const uint row_id = list[sg];
-        float acc = 0.0f;
-        device const half* wbase = W + size_t(row_id) * p.K;
-        for (uint k = lane * 8u; k < p.K; k += 256u) {
-          const float4 x0 = float4(*(device const half4*)(xr + k)), x1 = float4(*(device const half4*)(xr + k + 4u));
-          acc += dot(float4(*(device const half4*)(wbase + k)), x0) + dot(float4(*(device const half4*)(wbase + k + 4u)), x1);
-        }
-        best = simd_sum(acc);
-        idx = int(row_id);
-      }
-    } else {
-      for (uint c = 4u * sg; c < n; c += 32u) {
-        uint row_id[4];
-        for (uint j = 0; j < 4u; ++j) row_id[j] = list[min(c + j, n - 1u)];
-        float acc[4] = {};
-        for (uint k = lane * 8u; k < p.K; k += 256u) {
-          const float4 x0 = float4(*(device const half4*)(xr + k)), x1 = float4(*(device const half4*)(xr + k + 4u));
-          for (uint j = 0; j < 4u; ++j) {
-            device const half4* w = (device const half4*)(W + size_t(row_id[j]) * p.K + k);
-            acc[j] += dot(float4(w[0]), x0) + dot(float4(w[1]), x1);
-          }
-        }
-        for (uint j = 0; j < 4u; ++j) best_of(best, idx, simd_sum(acc[j]), int(row_id[j]));
-      }
-    }
-    if (lane == 0u) bv[sg][0] = best, bi[sg][0] = idx;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (t == 0u) {
-      best = bv[0][0], idx = bi[0][0];
-      for (uint s = 1u; s < 8u; ++s) best_of(best, idx, bv[s][0], bi[s][0]);
-      part[size_t(row0) * nch + g] = float2(best, as_type<float>(idx));
-    }
-    return;
-  }
-  uint mask = 0u;
-  if (i < p.N) {
-    const float ei = float(E[i]);
-    for (uint r = 0; r < nr_rows; ++r)
-      if (lq[size_t(row0 + r) * p.N + i] + ei * s_rn[r] >= s_L[r]) mask |= (1u << r);
-  }
-  if (mask != 0u) {
-    const uint pos = atomic_fetch_add_explicit(&count, 1u, memory_order_relaxed);
-    list[pos] = i;
-    masks[pos] = ushort(mask);
-  }
+  if (i < p.N && lq[i] + float(E[i]) * r >= L) list[atomic_fetch_add_explicit(&count, 1u, memory_order_relaxed)] = i;
   threadgroup_barrier(mem_flags::mem_threadgroup);
   const uint n = atomic_load_explicit(&count, memory_order_relaxed);
   if (n == 0u) {
-    if (t < nr_rows) part[size_t(row0 + t) * nch + g] = float2(-INFINITY, as_type<float>(0));
+    if (t == 0u) part[g] = float2(-INFINITY, as_type<float>(0));
     return;
   }
-  if (lane < nr_rows) bv[sg][lane] = -INFINITY, bi[sg][lane] = 0;
-  for (uint c = sg; c < n; c += 8u) {
-    const uint idx = list[c];
-    uint mk = uint(masks[c]);
-    device const half* wbase = W + size_t(idx) * p.K;
-    while (mk) {
-      const uint r0 = ctz(mk); mk &= mk - 1u;
-      const uint m1 = mk != 0u; const uint r1 = m1 ? ctz(mk) : r0; mk &= mk - 1u;
-      const uint m2 = mk != 0u; const uint r2 = m2 ? ctz(mk) : r0; mk &= mk - 1u;
-      const uint m3 = mk != 0u; const uint r3 = m3 ? ctz(mk) : r0; mk &= mk - 1u;
-      device const half* x0 = x + size_t(row0 + r0) * p.K;
-      device const half* x1 = x + size_t(row0 + r1) * p.K;
-      device const half* x2 = x + size_t(row0 + r2) * p.K;
-      device const half* x3 = x + size_t(row0 + r3) * p.K;
-      float a0 = 0, a1 = 0, a2 = 0, a3 = 0;
+  float best = -INFINITY;
+  int idx = 0;
+  if (n < 4u) {
+    if (sg < n) {
+      const uint row_id = list[sg];
+      float acc = 0.0f;
+      device const half* wbase = W + size_t(row_id) * p.K;
       for (uint k = lane * 8u; k < p.K; k += 256u) {
-        const float4 w0 = float4(*(device const half4*)(wbase + k)), w1 = float4(*(device const half4*)(wbase + k + 4u));
-        a0 += dot(w0, float4(*(device const half4*)(x0 + k))) + dot(w1, float4(*(device const half4*)(x0 + k + 4u)));
-        if (m1) a1 += dot(w0, float4(*(device const half4*)(x1 + k))) + dot(w1, float4(*(device const half4*)(x1 + k + 4u)));
-        if (m2) a2 += dot(w0, float4(*(device const half4*)(x2 + k))) + dot(w1, float4(*(device const half4*)(x2 + k + 4u)));
-        if (m3) a3 += dot(w0, float4(*(device const half4*)(x3 + k))) + dot(w1, float4(*(device const half4*)(x3 + k + 4u)));
+        const float4 x0 = float4(*(device const half4*)(x + k)), x1 = float4(*(device const half4*)(x + k + 4u));
+        acc += dot(float4(*(device const half4*)(wbase + k)), x0) + dot(float4(*(device const half4*)(wbase + k + 4u)), x1);
       }
-      const float v0 = simd_sum(a0);
-      if (lane == 0u) { float tb = bv[sg][r0]; int ti = bi[sg][r0]; best_of(tb, ti, v0, int(idx)); bv[sg][r0] = tb; bi[sg][r0] = ti; }
-      if (m1) { const float v1 = simd_sum(a1); if (lane == 0u) { float tb = bv[sg][r1]; int ti = bi[sg][r1]; best_of(tb, ti, v1, int(idx)); bv[sg][r1] = tb; bi[sg][r1] = ti; } }
-      if (m2) { const float v2 = simd_sum(a2); if (lane == 0u) { float tb = bv[sg][r2]; int ti = bi[sg][r2]; best_of(tb, ti, v2, int(idx)); bv[sg][r2] = tb; bi[sg][r2] = ti; } }
-      if (m3) { const float v3 = simd_sum(a3); if (lane == 0u) { float tb = bv[sg][r3]; int ti = bi[sg][r3]; best_of(tb, ti, v3, int(idx)); bv[sg][r3] = tb; bi[sg][r3] = ti; } }
+      best = simd_sum(acc);
+      idx = int(row_id);
+    }
+  } else {
+    for (uint c = 4u * sg; c < n; c += 32u) {
+      uint row_id[4];
+      for (uint j = 0; j < 4u; ++j) row_id[j] = list[min(c + j, n - 1u)];
+      float acc[4] = {};
+      for (uint k = lane * 8u; k < p.K; k += 256u) {
+        const float4 x0 = float4(*(device const half4*)(x + k)), x1 = float4(*(device const half4*)(x + k + 4u));
+        for (uint j = 0; j < 4u; ++j) {
+          device const half4* w = (device const half4*)(W + size_t(row_id[j]) * p.K + k);
+          acc[j] += dot(float4(w[0]), x0) + dot(float4(w[1]), x1);
+        }
+      }
+      for (uint j = 0; j < 4u; ++j) best_of(best, idx, simd_sum(acc[j]), int(row_id[j]));
     }
   }
+  if (lane == 0u) bv[sg] = best, bi[sg] = idx;
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  if (t < nr_rows) {
-    float best = bv[0][t];
-    int idx = bi[0][t];
-    for (uint s = 1u; s < 8u; ++s) best_of(best, idx, bv[s][t], bi[s][t]);
-    part[size_t(row0 + t) * nch + g] = float2(best, as_type<float>(idx));
+  if (t == 0u) {
+    best = bv[0], idx = bi[0];
+    for (uint s = 1u; s < 8u; ++s) best_of(best, idx, bv[s], bi[s]);
+    part[g] = float2(best, as_type<float>(idx));
   }
 }
 
@@ -1645,7 +1581,7 @@ kernel void head_seed_k(device const float4* lo [[buffer(0)]], device const half
   if (t == 0u) {
     ns = 0u;
     ccnt[row] = 0u;
-    if (row == 0u) cest[0] = 0u;
+    cest[row] = 0u;
     s_L = -INFINITY;
     s_top = -INFINITY;
   }
@@ -2055,16 +1991,12 @@ kernel void topk_list(device const float2* cand [[buffer(0)]], device const uint
   } else if (p.xn && row == 0u) {  // fused head_mode update for sampled verify (indirect grids)
     const bool was = hm[9] != 0u;
     uint tot = 0u;
-    if (was) {
-      for (uint r = 0; r < p.M; ++r) tot += cest[r];
-    } else {
-      tot = cest[0];
-    }
+    for (uint r = 0; r < p.M; ++r) tot += cest[r];
     const bool full = tot > (was ? HM_SCREEN : HM_FULL);
     const uint tiles = (p.N + 31u) / 32u, s = full ? 0u : 1u, f = full ? 1u : 0u;
     hm[0] = s, hm[1] = s * tiles, hm[2] = s;
     hm[3] = s * p.M, hm[4] = s, hm[5] = s;
-    hm[6] = s * ((p.N + HC - 1u) / HC), hm[7] = s, hm[8] = s;
+    hm[6] = s * ((p.N + HC - 1u) / HC), hm[7] = s * p.M, hm[8] = s;
     hm[9] = f, hm[10] = f * tiles, hm[11] = f;
     hm[12] = f * p.M, hm[13] = f, hm[14] = f;
     hm[HM_NFULL] += was, hm[HM_N] += 1u;
@@ -2073,139 +2005,73 @@ kernel void topk_list(device const float2* cand [[buffer(0)]], device const uint
 }
 
 // Every row whose upper bound lq + E ||x|| reaches the bound: its fp16 logit and row into the row's candidate list
-// (only surviving v >= L are written to cand, keeping topk_list's input tiny). For M > 1 (verify), a single
-// threadgroup per 256-vocab chunk handles up to 16 verify rows at once: E is read once and each unique candidate's
-// embedding row W[idx] is read from DRAM once and dotted against all active verify rows. Grid (chunks of HC, ceil(M/16)).
+// (only surviving v >= L are written to cand, keeping topk_list's input tiny; raw rescored counts go to cest[row]
+// for head_mode). Uses 1-row/SG path for sparse chunks (n < 4) and 4-row/SG batching for dense chunks. Grid (nch, rows).
 kernel void head_rescore_k(device const float* lq [[buffer(0)]], device const half* E [[buffer(1)]], device const float2* hb [[buffer(2)]],
                            device const half* W [[buffer(3)]], device const half* x [[buffer(4)]], constant Dims& p [[buffer(5)]],
                            device float2* cand [[buffer(6)]], device atomic_uint* cest [[buffer(7)]], device atomic_uint* ccnt [[buffer(8)]],
                            uint2 gr [[threadgroup_position_in_grid]], uint t [[thread_index_in_threadgroup]],
                            uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
   threadgroup uint list[HC + 4];
-  threadgroup ushort masks[HC + 4];
-  threadgroup float s_L[16], s_rn[16];
-  threadgroup atomic_uint count;
-  const uint g = gr.x, row0 = gr.y * 16u, nr_rows = min(16u, p.M - row0);
+  threadgroup float2 keep_buf[HC + 4];
+  threadgroup atomic_uint count, nkeep;
+  threadgroup uint base;
+  const uint g = gr.x, row = gr.y;
+  lq += size_t(row) * p.N, x += size_t(row) * p.K;
+  const float L = hb[row].x, r = hb[row].y;
   const uint i = g * HC + t;
-  if (t == 0u) atomic_store_explicit(&count, 0u, memory_order_relaxed);
-  if (t < nr_rows) {
-    const float2 h = hb[row0 + t];
-    s_L[t] = h.x;
-    s_rn[t] = h.y;
+  if (t == 0u) {
+    atomic_store_explicit(&count, 0u, memory_order_relaxed);
+    atomic_store_explicit(&nkeep, 0u, memory_order_relaxed);
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  if (nr_rows == 1u) {
-    const float L = s_L[0], r = s_rn[0];
-    const bool keep = i < p.N && lq[size_t(row0) * p.N + i] + float(E[i]) * r >= L;
-    if (keep) list[atomic_fetch_add_explicit(&count, 1u, memory_order_relaxed)] = i;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    const uint n = atomic_load_explicit(&count, memory_order_relaxed);
-    if (n == 0u) return;
-    device const half* xr = x + size_t(row0) * p.K;
-    device float2* cr = cand + size_t(row0) * CAPC;
-    if (n < 4u) {
-      if (sg < n) {
-        const uint row_id = list[sg];
-        float acc = 0.0f;
-        device const half* wbase = W + size_t(row_id) * p.K;
-        for (uint k = lane * 8u; k < p.K; k += 256u) {
-          const float4 x0 = float4(*(device const half4*)(xr + k)), x1 = float4(*(device const half4*)(xr + k + 4u));
-          acc += dot(float4(*(device const half4*)(wbase + k)), x0) + dot(float4(*(device const half4*)(wbase + k + 4u)), x1);
-        }
-        const float v = simd_sum(acc);
-        if (lane == 0u && v >= L) {
-          const uint pos = atomic_fetch_add_explicit(&ccnt[row0], 1u, memory_order_relaxed);
-          if (pos < CAPC) cr[pos] = float2(v, as_type<float>(int(row_id)));
-        }
-      }
-    } else {
-      for (uint c = 4u * sg; c < n; c += 32u) {
-        uint row_id[4];
-        for (uint j = 0; j < 4u; ++j) row_id[j] = list[min(c + j, n - 1u)];
-        float acc[4] = {};
-        for (uint k = lane * 8u; k < p.K; k += 256u) {
-          const float4 x0 = float4(*(device const half4*)(xr + k)), x1 = float4(*(device const half4*)(xr + k + 4u));
-          for (uint j = 0; j < 4u; ++j) {
-            device const half4* w = (device const half4*)(W + size_t(row_id[j]) * p.K + k);
-            acc[j] += dot(float4(w[0]), x0) + dot(float4(w[1]), x1);
-          }
-        }
-        for (uint j = 0; j < 4u; ++j) {
-          const float v = simd_sum(acc[j]);
-          if (lane == 0u && c + j < n && v >= L) {
-            const uint pos = atomic_fetch_add_explicit(&ccnt[row0], 1u, memory_order_relaxed);
-            if (pos < CAPC) cr[pos] = float2(v, as_type<float>(int(row_id[j])));
-          }
-        }
-      }
-    }
-    return;
-  }
-  uint mask = 0u;
-  if (i < p.N) {
-    const float ei = float(E[i]);
-    for (uint r = 0; r < nr_rows; ++r)
-      if (lq[size_t(row0 + r) * p.N + i] + ei * s_rn[r] >= s_L[r]) mask |= (1u << r);
-  }
-  if (mask != 0u) {
-    const uint pos = atomic_fetch_add_explicit(&count, 1u, memory_order_relaxed);
-    list[pos] = i;
-    masks[pos] = ushort(mask);
-  }
-  const uint rc_sg = simd_sum(popcount(mask));
-  if (lane == 0u && rc_sg != 0u) atomic_fetch_add_explicit(&cest[0], rc_sg, memory_order_relaxed);
+  if (i < p.N && lq[i] + float(E[i]) * r >= L) list[atomic_fetch_add_explicit(&count, 1u, memory_order_relaxed)] = i;
   threadgroup_barrier(mem_flags::mem_threadgroup);
   const uint n = atomic_load_explicit(&count, memory_order_relaxed);
   if (n == 0u) return;
-  for (uint c = sg; c < n; c += 8u) {
-    const uint idx = list[c];
-    uint mk = uint(masks[c]);
-    device const half* wbase = W + size_t(idx) * p.K;
-    while (mk) {
-      const uint r0 = ctz(mk); mk &= mk - 1u;
-      const uint m1 = mk != 0u; const uint r1 = m1 ? ctz(mk) : r0; mk &= mk - 1u;
-      const uint m2 = mk != 0u; const uint r2 = m2 ? ctz(mk) : r0; mk &= mk - 1u;
-      const uint m3 = mk != 0u; const uint r3 = m3 ? ctz(mk) : r0; mk &= mk - 1u;
-      device const half* x0 = x + size_t(row0 + r0) * p.K;
-      device const half* x1 = x + size_t(row0 + r1) * p.K;
-      device const half* x2 = x + size_t(row0 + r2) * p.K;
-      device const half* x3 = x + size_t(row0 + r3) * p.K;
-      float a0 = 0, a1 = 0, a2 = 0, a3 = 0;
+  if (t == 0u) atomic_fetch_add_explicit(&cest[row], n, memory_order_relaxed);
+  if (n < 4u) {
+    if (sg < n) {
+      const uint row_id = list[sg];
+      float acc = 0.0f;
+      device const half* wbase = W + size_t(row_id) * p.K;
       for (uint k = lane * 8u; k < p.K; k += 256u) {
-        const float4 w0 = float4(*(device const half4*)(wbase + k)), w1 = float4(*(device const half4*)(wbase + k + 4u));
-        a0 += dot(w0, float4(*(device const half4*)(x0 + k))) + dot(w1, float4(*(device const half4*)(x0 + k + 4u)));
-        if (m1) a1 += dot(w0, float4(*(device const half4*)(x1 + k))) + dot(w1, float4(*(device const half4*)(x1 + k + 4u)));
-        if (m2) a2 += dot(w0, float4(*(device const half4*)(x2 + k))) + dot(w1, float4(*(device const half4*)(x2 + k + 4u)));
-        if (m3) a3 += dot(w0, float4(*(device const half4*)(x3 + k))) + dot(w1, float4(*(device const half4*)(x3 + k + 4u)));
+        const float4 x0 = float4(*(device const half4*)(x + k)), x1 = float4(*(device const half4*)(x + k + 4u));
+        acc += dot(float4(*(device const half4*)(wbase + k)), x0) + dot(float4(*(device const half4*)(wbase + k + 4u)), x1);
       }
-      const float v0 = simd_sum(a0);
-      if (lane == 0u && v0 >= s_L[r0]) {
-        const uint pos = atomic_fetch_add_explicit(&ccnt[row0 + r0], 1u, memory_order_relaxed);
-        if (pos < CAPC) cand[size_t(row0 + r0) * CAPC + pos] = float2(v0, as_type<float>(int(idx)));
+      const float v = simd_sum(acc);
+      if (lane == 0u && v >= L) {
+        const uint pos = atomic_fetch_add_explicit(&nkeep, 1u, memory_order_relaxed);
+        keep_buf[pos] = float2(v, as_type<float>(int(row_id)));
       }
-      if (m1) {
-        const float v1 = simd_sum(a1);
-        if (lane == 0u && v1 >= s_L[r1]) {
-          const uint pos = atomic_fetch_add_explicit(&ccnt[row0 + r1], 1u, memory_order_relaxed);
-          if (pos < CAPC) cand[size_t(row0 + r1) * CAPC + pos] = float2(v1, as_type<float>(int(idx)));
+    }
+  } else {
+    for (uint c = 4u * sg; c < n; c += 32u) {
+      uint row_id[4];
+      for (uint j = 0; j < 4u; ++j) row_id[j] = list[min(c + j, n - 1u)];
+      float acc[4] = {};
+      for (uint k = lane * 8u; k < p.K; k += 256u) {
+        const float4 x0 = float4(*(device const half4*)(x + k)), x1 = float4(*(device const half4*)(x + k + 4u));
+        for (uint j = 0; j < 4u; ++j) {
+          device const half4* w = (device const half4*)(W + size_t(row_id[j]) * p.K + k);
+          acc[j] += dot(float4(w[0]), x0) + dot(float4(w[1]), x1);
         }
       }
-      if (m2) {
-        const float v2 = simd_sum(a2);
-        if (lane == 0u && v2 >= s_L[r2]) {
-          const uint pos = atomic_fetch_add_explicit(&ccnt[row0 + r2], 1u, memory_order_relaxed);
-          if (pos < CAPC) cand[size_t(row0 + r2) * CAPC + pos] = float2(v2, as_type<float>(int(idx)));
-        }
-      }
-      if (m3) {
-        const float v3 = simd_sum(a3);
-        if (lane == 0u && v3 >= s_L[r3]) {
-          const uint pos = atomic_fetch_add_explicit(&ccnt[row0 + r3], 1u, memory_order_relaxed);
-          if (pos < CAPC) cand[size_t(row0 + r3) * CAPC + pos] = float2(v3, as_type<float>(int(idx)));
+      for (uint j = 0; j < 4u; ++j) {
+        const float v = simd_sum(acc[j]);
+        if (lane == 0u && c + j < n && v >= L) {
+          const uint pos = atomic_fetch_add_explicit(&nkeep, 1u, memory_order_relaxed);
+          keep_buf[pos] = float2(v, as_type<float>(int(row_id[j])));
         }
       }
     }
   }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const uint nk = atomic_load_explicit(&nkeep, memory_order_relaxed);
+  if (nk == 0u) return;
+  if (t == 0u) base = atomic_fetch_add_explicit(&ccnt[row], nk, memory_order_relaxed);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (t < nk && base + t < CAPC) cand[size_t(row) * CAPC + base + t] = keep_buf[t];
 }
 
 // A verify's rows from their full fp16 logits lg [row][N] (hgemm_vk_f32, the tied embedding): every token that can be
