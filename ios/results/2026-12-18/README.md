@@ -3,6 +3,9 @@
 The engine through the iOS app in `ios/`, plain decoding and DFlash2, on two phones held out of the Boston farm.
 Measured from 22:00 to 22:09 UTC.
 
+These numbers are for the engine on main 85cf4b2, before #2 changed the kernels and dropped a weight copy, and for a
+Debug build. They do not describe a later engine.
+
 ## Setup
 
 | | iPhone 17 Pro | iPhone 18 Pro |

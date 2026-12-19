@@ -4,6 +4,9 @@ Piotr's speculative-decoding benchmark (`bench/run.py` before 4c8345a, restored 
 app's `bench` command, on two phones held out of the Boston farm. Runs started from 22:54 UTC on 2026-12-18 and the last
 one started at 00:41 UTC on 2026-12-19.
 
+These numbers are for the engine on main 85cf4b2, before #2 changed the kernels and dropped a weight copy, and for a
+Debug build. Commits 58f4932 and 2442124 below are on that base.
+
 ## Setup
 
 | | iPhone 17 Pro | iPhone 18 Pro |

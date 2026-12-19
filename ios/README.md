@@ -1,7 +1,7 @@
 # iOS test app
 
 A test app that runs the engine on an iPhone through `lfm.h`. It decodes a prompt prepared on the Mac and reports
-the CLI's timing lines plus memory. There is no tokenizer and no chat.
+the CLI's timing lines plus memory. It is text only: there is no tokenizer, no chat and no vision.
 
 The bundle id is `ai.liquid.liquid-pipette`, the internal-pipette-clients app's. The farm iPhones are provisioned
 for that id, and their Single App Mode launches no other. Installing this app replaces Pipette on the phone but keeps
@@ -26,9 +26,9 @@ The reference needs an M5-family Mac: on an M3 Max the same commands print wrong
 
 ```bash
 (cd ios && xcodegen)   # only after editing project.yml
-xcodebuild -project ios/Pipette.xcodeproj -scheme Pipette -destination generic/platform=iOS \
+xcodebuild -project ios/Pipette.xcodeproj -scheme Pipette -configuration Release -destination generic/platform=iOS \
   -derivedDataPath build -allowProvisioningUpdates LFM_COMMIT=$(git describe --always --dirty) build   # team 353N5JSDGZ
-xcrun devicectl device install app --device <device> build/Build/Products/Debug-iphoneos/Pipette.app
+xcrun devicectl device install app --device <device> build/Build/Products/Release-iphoneos/Pipette.app
 xcrun devicectl device copy to --device <device> --domain-type appDataContainer \
   --domain-identifier ai.liquid.liquid-pipette --source models/LFM3-1.7B-QAD-Q4_0.bin --destination Documents/lfm3/model.bin
 # the same for models/LFM3-1.7B-DFlash2-Q4_0.bin as Documents/lfm3/draft.bin, and prompt.txt
@@ -37,11 +37,18 @@ xcrun devicectl device process launch --console --terminate-existing --device <d
   [--max-wait 300] [--skip-thermal]
 ```
 
+`--nodes` is 1 .. 31, at most 15 when sampling. Records name the build configuration: time a Release build.
+
 First the app waits until the phone is charging, or plugged in and full, as the internal-pipette-clients app does.
 Then, before the model loads and again before the run, it waits for that app's readiness gate. The gate waits until the thermal state is nominal, the SoC die is under 36 C, and under one core is busy. Both
 waits poll every 3 s and fail with `device_not_ready` after `--max-wait` seconds. `--skip-thermal` waives the thermal
-state and the die temperature, but not the CPU check. The die temperature comes from private IOHID sensors, so never
-submit this app to the App Store or TestFlight.
+state and the die temperature, but not the CPU check.
+
+The die temperature is the app's only private API. `App/Thermal.m` reads the PMU die sensors through IOHID, as
+internal-pipette-clients does, because the public thermal state cannot tell a cool die from a hot one: in all 5,871
+gate readings on these phones it was nominal, with the die at up to 72 C. Everything else (thermal state, charger,
+CPU load, memory footprint, Metal) uses public APIs. Because of the die sensor, never submit this app to the App
+Store or TestFlight.
 
 The app is driven headless, one command per launch, and each command exits when done:
 - `status` prints the build, the files, the charger, the readiness criteria and memory.
@@ -67,16 +74,17 @@ Each run is the same as a `run`: the charger wait, the gate, the model loaded, t
 JSON line to `Documents/lfm3/bench.jsonl` with `run.py`'s fields (`set`, `id`, `setup`, `tokens`, `n`, `seconds`,
 `cycles`). The line also carries the build commit, device, iOS, flags, start time, load and prefill times, GPU time,
 footprints, power, Low Power Mode, and the gate's readings before the load, before the run and after the run. Runs
-already in the file are skipped, so relaunching resumes.
+already in the file are skipped, so relaunching resumes. A run matches by set, id and setup, not by build, so give
+each build or drafter its own `--out`.
 
 ```bash
 hf download LiquidAI/LFM3-1.7B tokenizer_config.json chat_template.jinja special_tokens_map.json \
   --local-dir models/LFM3-1.7B   # run.py renders with transformers' chat template; prepare fetches only the tokenizer
 uv run --with transformers python ios/bench/phone_prompts.py models/LFM3-1.7B models/prompts.txt   # run.py's ids
-uv run python ios/bench/bf16_drafter.py models/LFM3-1.7B-DFlash2-BF16.bin   # the drafter of Piotr's numbers
+uv run python ios/bench/bf16_drafter.py models/LFM3-1.7B-DFlash2-BF16.bin   # only to compare with Piotr's numbers
 xcrun devicectl device copy to --device <device> --domain-type appDataContainer \
   --domain-identifier ai.liquid.liquid-pipette --source models/prompts.txt --destination Documents/lfm3/prompts.txt
-# and models/LFM3-1.7B-DFlash2-BF16.bin as Documents/lfm3/draft.bin
+# draft.bin is lfm.prepare's Q4_0 drafter; copy the BF16 one over it to compare with Piotr's numbers
 xcrun devicectl device process launch --console --terminate-existing --device <device> ai.liquid.liquid-pipette \
   bench [--per N] [--out NAME] [--max-wait 300] [--skip-thermal]
 xcrun devicectl device copy from --device <device> --domain-type appDataContainer \
