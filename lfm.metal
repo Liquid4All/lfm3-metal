@@ -1196,28 +1196,37 @@ kernel void attn_verify_sg(device const half* Q [[buffer(0)]], device half* Kc [
     }
     simdgroup_barrier(mem_flags::mem_threadgroup);
     const bool full_block = r < rows && k0 + 32 <= pos0 && k0 + 32 <= s1 && (!p.window || k0 + p.window > qpos);
-    float mx = -INFINITY, sc[16];
+    threadgroup const float4* sS4 = (threadgroup const float4*)(sS[sg] + rr * 32 + hf * 16);
+    float4 sc[4];
+    float mx = -INFINITY;
     if (full_block) {
-      for (uint j = 0; j < 16; ++j) {
-        sc[j] = sS[sg][rr * 32 + hf * 16 + j] * qscale;
-        mx = max(mx, sc[j]);
+      for (uint q = 0; q < 4; ++q) {
+        sc[q] = sS4[q] * qscale;
+        mx = max(mx, max(max(sc[q].x, sc[q].y), max(sc[q].z, sc[q].w)));
       }
     } else {
-      for (uint j = 0; j < 16; ++j) {
-        const uint kk = hf * 16 + j, kp = k0 + kk;
-        const bool ok = r < rows && kp < s1 && (kp < pos0 ? (!p.window || kp + p.window > qpos) : bool(anc >> (kp - pos0) & 1));
-        sc[j] = ok ? sS[sg][rr * 32 + kk] * qscale : -INFINITY;
-        mx = max(mx, sc[j]);
+      for (uint q = 0; q < 4; ++q) {
+        const float4 sv = sS4[q] * qscale;
+        float4 v;
+        for (uint b = 0; b < 4; ++b) {
+          const uint kk = hf * 16 + q * 4 + b, kp = k0 + kk;
+          const bool ok = r < rows && kp < s1 && (kp < pos0 ? (!p.window || kp + p.window > qpos) : bool(anc >> (kp - pos0) & 1));
+          v[b] = ok ? sv[b] : -INFINITY;
+        }
+        sc[q] = v;
+        mx = max(mx, max(max(v.x, v.y), max(v.z, v.w)));
       }
     }
     mx = max(mx, simd_shuffle_xor(mx, 1));
     const float m_new = max(m_r, mx), base = m_new == -INFINITY ? 0.0f : m_new, alpha = exp2(m_r - base);
-    float sum = 0;
-    for (uint j = 0; j < 16; ++j) {
-      const float e = exp2(sc[j] - base);
-      sum += e;
-      sP[sg][rr * 32 + hf * 16 + j] = half(e);
+    threadgroup half4* sP4 = (threadgroup half4*)(sP[sg] + rr * 32 + hf * 16);
+    float4 sum4 = 0;
+    for (uint q = 0; q < 4; ++q) {
+      const float4 e = exp2(sc[q] - base);
+      sum4 += e;
+      sP4[q] = half4(e);
     }
+    float sum = (sum4.x + sum4.y) + (sum4.z + sum4.w);
     sum += simd_shuffle_xor(sum, 1);
     l_r = l_r * alpha + sum, m_r = m_new;
     if (hf == 0) sA[sg][rr] = alpha;
@@ -1234,9 +1243,9 @@ kernel void attn_verify_sg(device const half* Q [[buffer(0)]], device half* Kc [
     pv.run(tP, tV, cO);
     VT tV2((device half*)vbase + size_t(k0) * AD + AD / 2, extents<int32_t, AD / 2, 32>(), array<int32_t, 2>{1, int32_t(AD)});
     pv.run(tP, tV2, cO2);
-    simdgroup_barrier(mem_flags::mem_threadgroup);
   }
   if (p.nsplit == 1) {  // one split: the output itself, as attn_merge_v writes it (1 / l, the gate)
+    simdgroup_barrier(mem_flags::mem_threadgroup);
     if (hf == 0) sA[sg][rr] = l_r;
     simdgroup_barrier(mem_flags::mem_threadgroup);
     const uint gofs = (p.Hq + 2 * p.Hkv) * AD, gs = p.Hq * AD + 2 * p.Hkv * AD + p.Hq;
