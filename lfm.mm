@@ -151,7 +151,7 @@ struct Engine {
   bool pf_on = false;
   size_t pf_budget[5] = {1u << 20, 6u << 20, 2u << 20, 0, 0};  // bytes: norm, attention, merge, rope, conv (measured)
   void pf_plan(const Model& mm, const std::string& w) {
-    pfq.push_back({w, mm.wt, mm.toff.at(w), size_t((kdim_n(mm, w) + 31) / 32) * (kdim(mm, w) / 32) * 512});
+    pfq.push_back({w, mm.wt, mm.toff.at(w), size_t((kdim_n(mm, w) + 31) / 32) * (kdim(mm, w) / 64) * 1152});
   }
   void pf_drop(const std::string& w) {
     while (!pfq.empty() && pfq.front().w == w) pfq.pop_front();
@@ -389,19 +389,20 @@ struct Engine {
       [e setBytes:&n length:4 atIndex:2];
       [e dispatchThreads:MTLSizeMake(n, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
     }
-    // the tile-major copy: per 32-row tile and group, 512 bytes of codes and 64 of scales
-    size_t tw = 0, ts = 0;
+    // the tile-major interleaved copy: per 32-row tile and pair of groups, 1152 bytes (2 x 512B codes + 128B paired half2 scales)
+    size_t tw = 0;
     std::map<std::string, std::pair<uint32_t, uint32_t>> nk;  // rows, groups per row
     for (auto& [name, o] : mm.qoff) {
       const size_t groups = mm.bytes.at(name + ".scales") / 2;  // rows x groups per row
       const uint32_t ng = uint32_t(kdim(mm, name) / 32);
+      if (ng % 2) die("repack_tile requires even group count: " + name);
       const uint32_t N = uint32_t(groups / ng), tiles = (N + 31) / 32;
       nk[name] = {N, ng};
-      mm.toff[name] = tw, mm.soff[name] = ts;
-      tw += size_t(tiles) * ng * 512, ts += size_t(tiles) * ng * 64;
+      mm.toff[name] = tw, mm.soff[name] = 0;
+      tw += size_t(tiles) * (ng / 2) * 1152;
     }
     mm.wt = [dev newBufferWithLength:tw options:MTLResourceStorageModePrivate];
-    mm.st = [dev newBufferWithLength:ts options:MTLResourceStorageModePrivate];
+    mm.st = [dev newBufferWithLength:16 options:MTLResourceStorageModePrivate];  // dummy (scales interleaved in wt)
     if (!mm.wt || !mm.st) die("out of memory");
     [e setComputePipelineState:k["repack_tile"]];
     for (auto& [name, o] : mm.qoff) {
@@ -409,9 +410,8 @@ struct Engine {
       [e setBuffer:mm.wq offset:o atIndex:0];
       [e setBuffer:mm.buf offset:mm.at(name + ".scales") atIndex:1];
       [e setBuffer:mm.wt offset:mm.toff[name] atIndex:2];
-      [e setBuffer:mm.st offset:mm.soff[name] atIndex:3];
-      [e setBytes:v length:8 atIndex:4];
-      [e dispatchThreadgroups:MTLSizeMake((v[0] + 31) / 32, v[1], 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+      [e setBytes:v length:8 atIndex:3];
+      [e dispatchThreadgroups:MTLSizeMake((v[0] + 31) / 32, v[1] / 2, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
     }
     [e endEncoding];
     [cb commit];
@@ -814,8 +814,7 @@ struct Engine {
     const int R = dm.i("sel_rank");
     const size_t lm_tiles = size_t(DV) / 32, ng_h = size_t(H) / 32;
     const bool fuse_lm_sel = B <= 16 && (DV % 32 == 0) &&
-        dm.toff.at("sel_h") == dm.toff.at("lm_head") + lm_tiles * ng_h * 512 &&
-        dm.soff.at("sel_h") == dm.soff.at("lm_head") + lm_tiles * ng_h * 64;
+        dm.toff.at("sel_h") == dm.toff.at("lm_head") + lm_tiles * (ng_h / 2) * 1152;
     if (fuse_lm_sel) {
       pf_drop("lm_head");
       Dims dl = dims(DV + R, H, 0, B);

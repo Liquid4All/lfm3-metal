@@ -183,27 +183,34 @@ kernel void repack_q4(device const uint4* src [[buffer(0)]], device uint4* dst [
   dst[i] = r;
 }
 
-// Tile-major copy for the tensor-unit GEMMs (qgemm_vk): per tile of 32 rows and group of 32
-// K, the 32 lanes' operand words in lane order (512 bytes: lane l's uint4 holds word kw(l) of rows
-// noff(l) + 8 j, j = 0 .. 3, as the right-input cooperative tensor wants them) and the 32 rows' scales
-// (64 bytes). One 16-byte load per lane per group, scales by simd_shuffle. src: the repacked codes
-// (repack_q4), rows past N read as 0. Grid: tiles x groups threadgroups of 32.
+// Tile-major copy for the tensor-unit GEMMs (qgemm_vk, NG = 2): per tile of 32 rows and pair of
+// 32-K groups (gp = 0 .. ng/2 - 1), one contiguous 1152-byte (9 x 128B, 72 uint4) block:
+//   uint4[0..31]  (512 B): lane l's operand words for group 2*gp
+//   uint4[32..63] (512 B): lane l's operand words for group 2*gp + 1
+//   half2[0..31]  (128 B): row (tile*32 + l)'s paired scales (s0, s1) at uint4 offset +64
+// Single buffer, paired half2 scale load, and prefetch automatically warms scales with codes.
 kernel void repack_tile(device const uint* src [[buffer(0)]], device const half* S [[buffer(1)]], device uint4* dst [[buffer(2)]],
-                        device half* dS [[buffer(3)]], constant uint2& nk [[buffer(4)]], uint2 tg [[threadgroup_position_in_grid]],
+                        constant uint2& nk [[buffer(3)]], uint2 tg [[threadgroup_position_in_grid]],
                         uint l [[thread_index_in_simdgroup]]) {
   constexpr auto desc = matmul2d_descriptor(16, 32, 32, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
   matmul2d<desc, execution_simdgroup> op;
   auto bT = op.template get_right_input_cooperative_tensor<half, half, float>();
   const auto i0 = bT.get_multidimensional_index(uint16_t(0));
-  const uint kw = uint(i0[0]) / 4, noff = uint(i0[1]), N = nk.x, ng = nk.y, tile = tg.x, g = tg.y;
-  uint4 w;
+  const uint kw = uint(i0[0]) / 4, noff = uint(i0[1]), N = nk.x, ng = nk.y, ng2 = ng / 2, tile = tg.x, gp = tg.y;
+  const uint g0 = gp * 2, g1 = g0 + 1;
+  uint4 w0, w1;
   for (uint j = 0; j < 4; ++j) {
     const uint row = tile * 32 + noff + 8 * j;
-    w[j] = row < N ? src[(size_t(row) * ng + g) * 4 + kw] : 0u;
+    w0[j] = row < N ? src[(size_t(row) * ng + g0) * 4 + kw] : 0u;
+    w1[j] = row < N ? src[(size_t(row) * ng + g1) * 4 + kw] : 0u;
   }
-  dst[(size_t(tile) * ng + g) * 32 + l] = w;
+  const size_t base = (size_t(tile) * ng2 + gp) * 72;
+  dst[base + l] = w0;
+  dst[base + 32 + l] = w1;
   const uint row = tile * 32 + l;
-  dS[(size_t(tile) * ng + g) * 32 + l] = row < N ? S[size_t(row) * ng + g] : half(0);
+  const half s0 = row < N ? S[size_t(row) * ng + g0] : half(0);
+  const half s1 = row < N ? S[size_t(row) * ng + g1] : half(0);
+  ((device half2*)(dst + base + 64))[l] = half2(s0, s1);
 }
 
 // ---------------------------------------------------------------- matrix-vector (decode)
@@ -911,21 +918,24 @@ kernel void qgemm_vk(device const half* X [[buffer(0)]], device const uint4* W [
     if (cT.is_valid_element(i)) cT[i] = 0;
   const auto i0 = bT.get_multidimensional_index(uint16_t(0));
   const uint noff = uint(i0[1]);
+  static_assert(NG == 2, "interleaved wt+st layout requires NG == 2");
+  const uint ng2 = ng / 2;
   for (uint g0 = sg * NG; g0 < ng; g0 += SGK * NG) {
     XT tX((device half*)X + g0 * G, extents<int32_t, KC, TM>(), array<int32_t, 2>{1, int32_t(K)});
-    uint4 wv[NT][NG];
-    half dv[NT][NG];
+    const uint gp = g0 / 2;
+    uint4 wv[NT][2];
+    half2 d2v[NT];
     for (uint u = 0; u < NT; ++u) {
-      const size_t tb = size_t(min(tg.y * NT + u, ntile - 1)) * ng * 32 + lane;  // (past the last tile: a copy, not stored)
-      for (uint gl = 0; gl < NG; ++gl) {
-        dv[u][gl] = S[tb + (g0 + gl) * 32];
-        wv[u][gl] = W[tb + (g0 + gl) * 32];
-      }
+      const size_t base = (size_t(min(tg.y * NT + u, ntile - 1)) * ng2 + gp) * 72;  // 72 uint4 = 1152 B
+      wv[u][0] = W[base + lane];
+      wv[u][1] = W[base + 32 + lane];
+      d2v[u] = ((device const half2*)(W + base + 64))[lane];
     }
-    for (uint gl = 0; gl < NG; ++gl)
-      for (uint j = 0; j < TN / 8; ++j) {
+    for (uint j = 0; j < TN / 8; ++j) {
+      const half2 ds = as_type<half2>(simd_shuffle(as_type<uint>(d2v[j / 4]), noff + 8 * (j % 4)));
+      for (uint gl = 0; gl < 2; ++gl) {
         const uint v = wv[j / 4][gl][j % 4];
-        const half d = simd_shuffle(dv[j / 4][gl], noff + 8 * (j % 4));
+        const half d = gl ? ds.y : ds.x;
         constexpr half z = 1032.0h;  // 1024 + the code's zero
         const half2 a = (as_type<half2>((v & 0x000F000Fu) | 0x64006400u) - z) * d;
         const half2 b = (as_type<half2>(((v >> 4) & 0x000F000Fu) | 0x64006400u) - z) * d;
@@ -935,6 +945,7 @@ kernel void qgemm_vk(device const half* X [[buffer(0)]], device const uint4* W [
         bT[e0] = a.x, bT[e0 + 1] = b.x, bT[e0 + 2] = c.x, bT[e0 + 3] = e.x;
         bT[e1] = a.y, bT[e1 + 1] = b.y, bT[e1 + 2] = c.y, bT[e1 + 3] = e.y;
       }
+    }
     op.run(tX, bT, cT);
   }
   for (uint16_t i = 0; i < cT.get_capacity(); ++i)
