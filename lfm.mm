@@ -190,6 +190,8 @@ struct Engine {
   int conv_tg = 128;  // verify short conv: threads per threadgroup
   int vsplit = 32;    // verify / draft attention: keys per split
   id<MTLBuffer> xnb;  // ||x|| per row of the last norm (the head's bounds)
+  id<MTLBuffer> xcorr;  // M=1 decode precomputed qgemv activation correction [64]
+  bool xcorr_valid = false;
   id<MTLBuffer> h, x, bcx, y, o, qkvg, Q, att, ff, logits, dlogits, part, tokens, Op, ML, cstate, lo, hb;
   id<MTLBuffer> emb_rows, emb_feat;  // prompt rows whose embedding is given (a picture's features)
   int n_emb = 0;
@@ -290,7 +292,10 @@ struct Engine {
     id<MTLLibrary> lib = [dev newLibraryWithSource:src options:opts error:&err];
     if (!lib) die(std::string("kernel compilation failed: ") + err.localizedDescription.UTF8String);
     const std::string qv = "_" + std::to_string(qv_r) + "_" + std::to_string(qv_s), qk = "_" + std::to_string(qk_r) + "_" + std::to_string(qk_s);
-    for (const char* epi : {"", "_swiglu", "_f32"}) pipeline(lib, std::string("qgemv") + epi, std::string("qgemv") + epi + qv);
+    for (const char* epi : {"", "_swiglu", "_f32"}) {
+      pipeline(lib, std::string("qgemv") + epi, std::string("qgemv") + epi + qv);
+      pipeline(lib, std::string("qgemv_c") + epi, std::string("qgemv_c") + epi + qv);
+    }
     for (const char* epi : {"", "_swiglu"}) pipeline(lib, std::string("qgemv_k") + epi, std::string("qgemv_k") + epi + qk);
     // prefill GEMM: 32 x 32 tiles, 2 groups per call; 64 x 32 for N >= 8192
     for (const char* epi : {"", "_swiglu"}) {
@@ -329,7 +334,7 @@ struct Engine {
     h = alloc(R * m.H * 4), x = alloc((R + 16) * m.H * 2), bcx = alloc(R * 3 * m.H * 2), y = alloc(R * m.H * 2), o = alloc(R * m.H * 2);
     qkvg = alloc(R * QKVG * 2), Q = alloc(R * m.Hq * m.D * 2), att = alloc(R * m.Hq * m.D * 2), ff = alloc(R * m.I * 2);
     logits = alloc(size_t(vr) * m.V * 4), part = alloc(size_t(vr) * (m.V / HC + 1) * 8), tokens = alloc(size_t(ctx + 16) * 4);
-    xnb = alloc(R * 4), lo = alloc(size_t(vr) * (m.V / 32 + 1) * 16), hb = alloc(VMAX * 8);
+    xnb = alloc(R * 4), xcorr = alloc(64 * 4), lo = alloc(size_t(vr) * (m.V / 32 + 1) * 16), hb = alloc(VMAX * 8);
     for (int l = 0; l < m.L; ++l) {
       const bool attn = m.types[l] != 'c';
       kc.push_back(attn ? size_t(nattn) * m.Hkv * Lmax * m.D * 2 : 0);
@@ -491,7 +496,9 @@ struct Engine {
         set(e, (std::string("qgemv_k") + epi).c_str(), {wb, sb, {in, in_off}, {out, 0}}, d);
         go(e, MTLSizeMake(N / qk_r, 1, 1), MTLSizeMake(32 * qk_s, 1, 1));
       } else {
-        set(e, (std::string("qgemv") + epi).c_str(), {wb, sb, {in, in_off}, {out, 0}}, d);
+        const bool hc = xcorr_valid && in == x && in_off == 0 && K == m.H;
+        set(e, (std::string(hc ? "qgemv_c" : "qgemv") + epi).c_str(), {wb, sb, {in, in_off}, {out, 0}}, d);
+        [e setBuffer:xcorr offset:0 atIndex:5];
         go(e, MTLSizeMake(N / (qv_r * qv_s), 1, 1), MTLSizeMake(32 * qv_s, 1, 1));
       }
     } else if (M <= 16 && mm.wt) {
@@ -527,6 +534,7 @@ struct Engine {
     set(e, kn, {{o, 0}, {h, 0}, {m.buf, m.at(post)}, {m.buf, m.at(next)}, {x, 0}}, d);
     [e setBuffer:tap_i >= 0 ? tap : x offset:tap_i >= 0 ? size_t(tap_row) * taps.size() * m.H * 2 : 0 atIndex:6];
     [e setBuffer:xnb offset:0 atIndex:7];
+    [e setBuffer:xcorr offset:0 atIndex:8];
     pf_bind(e);
     go(e, MTLSizeMake(M + extra, 1, 1), MTLSizeMake(M == 1 ? res_n : M <= VMAX ? vres_n : 256, 1, 1));
   }
@@ -564,7 +572,11 @@ struct Engine {
     set(e, "embed", {{tokens, 0}, {m.buf, m.at("embed")}, {h, 0}}, de);
     go(e, MTLSizeMake(H / 256, M, 1), MTLSizeMake(256, 1, 1));
     if (n_emb && !verify && M > 1) embed_given(e, M, pos0);
-    set(e, "rmsnorm", {{h, 0}, {m.buf, m.at("L0.op_norm")}, {x, 0}}, dims());
+    xcorr_valid = (M == 1);
+    Dims dr0 = dims(0, 0, 0, M);
+    dr0.xn = (M == 1);
+    set(e, "rmsnorm", {{h, 0}, {m.buf, m.at("L0.op_norm")}, {x, 0}}, dr0);
+    [e setBuffer:xcorr offset:0 atIndex:4];
     go(e, MTLSizeMake(M, 1, 1), MTLSizeMake(256, 1, 1));
     for (int l = 0; l < m.L; ++l) {
       const std::string P = "L" + std::to_string(l) + ".";
@@ -780,6 +792,7 @@ struct Engine {
       if (cyc) n = vrows();
       matmul(e, dm, "fc", tap, 0, y, n, H, int(taps.size()) * H);
       set(e, "rmsnorm_h", {{y, 0}, {dm.buf, dm.at("hidden_norm")}, {x, 0}}, dd(n, 0, 0));
+      [e setBuffer:xcorr offset:0 atIndex:4];
       go(e, MTLSizeMake(n, 1, 1), MTLSizeMake(256, 1, 1));
       matmul(e, dm, "ctx_kv", x, 0, ff, n, dm.L * KVW, H);  // [n][layer][k | v]
       Dims d = dd(n, ctx0, 2);
@@ -802,6 +815,7 @@ struct Engine {
     set(e, "embed", {{dtok, 0}, {m.buf, m.at("embed")}, {h, 0}}, dims(0, 0, 0, B));
     go(e, MTLSizeMake(H / 256, B, 1), MTLSizeMake(256, 1, 1));
     set(e, "rmsnorm", {{h, 0}, {dm.buf, dm.at("L0.in_norm")}, {x, 0}}, dd(B, 0, 0));
+    [e setBuffer:xcorr offset:0 atIndex:4];
     go(e, MTLSizeMake(B, 1, 1), MTLSizeMake(256, 1, 1));
     const size_t lstride = size_t(dm.Hkv) * Lmax * D * 2;
     const int NG4 = 4 * (H / 16);  // DFlash2 conv coefficients per row: [side][tap][group]
