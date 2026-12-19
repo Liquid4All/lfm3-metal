@@ -1276,14 +1276,14 @@ kernel void add_conv_norm(device const half* o [[buffer(0)]], device float* h [[
 
 // Selector, step 1: per block row k = 1 .. M - 1 (threadgroup k - 1) the SK = 16 likeliest draft-vocabulary rows of
 // its logits (ties: lower row) -> cand [M][SK], their logits -> cu [M][SK], and log(their softmax mass) -> cm [M].
-// 512 threads (16 simdgroups), 512-bin histogram, vectorized float4 loads from L2/SLC, exp2, 5 barriers total.
-constant constexpr uint SK = 16, TB = 32, TNB = 512, TCAP = 1024;
+// 1024 threads, vectorized float4 loads from L2/SLC (no v[128] register spill), exp2, 5 barriers total.
+constant constexpr uint SK = 16, TB = 64, TNB = 1024, TCAP = 1024;
 kernel void df2_top(device const float* lg [[buffer(0)]], device int* cand [[buffer(1)]], device float* cu [[buffer(2)]],
                     device float* cm [[buffer(3)]], constant Dims& p [[buffer(4)]], uint tg [[threadgroup_position_in_grid]],
                     uint t [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]],
                     uint lane [[thread_index_in_simdgroup]]) {
-  threadgroup float red[16], cv[TCAP];
-  threadgroup uint sums[16];
+  threadgroup float red[32], cv[TCAP];
+  threadgroup uint sums[32];
   threadgroup int ci[TCAP];
   threadgroup atomic_uint hist[TNB];
   threadgroup atomic_uint cnt;
@@ -1292,7 +1292,7 @@ kernel void df2_top(device const float* lg [[buffer(0)]], device int* cand [[buf
   lg += size_t(k) * N;
   device const float4* lg4 = (device const float4*)lg;
   float m = -INFINITY;
-  for (uint i = t; i < N4; i += 512u) {
+  for (uint i = t; i < N4; i += 1024u) {
     const float4 v = lg4[i];
     m = max(m, max(max(v.x, v.y), max(v.z, v.w)));
   }
@@ -1305,10 +1305,10 @@ kernel void df2_top(device const float* lg [[buffer(0)]], device int* cand [[buf
     cut = TNB;
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  m = simd_max(lane < 16u ? red[lane] : -INFINITY);
+  m = simd_max(red[lane]);
   float s = 0.0f;
   const float fTB = float(TB), fTNB = float(TNB);
-  for (uint i = t; i < N4; i += 512u) {
+  for (uint i = t; i < N4; i += 1024u) {
     const float4 v = lg4[i];
     const float4 e = exp2((v - m) * LOG2E);
     s += (e.x + e.y) + (e.z + e.w);
@@ -1327,17 +1327,17 @@ kernel void df2_top(device const float* lg [[buffer(0)]], device int* cand [[buf
   s = simd_sum(s);
   if (lane == 0u) red[sg] = s;
   threadgroup_barrier(mem_flags::mem_threadgroup);  // publishes red and hist
-  const float lse_sum = simd_sum(lane < 16u ? red[lane] : 0.0f);
+  const float lse_sum = simd_sum(red[lane]);
   const uint h = atomic_load_explicit(&hist[t], memory_order_relaxed), ps = simd_prefix_inclusive_sum(h);
   if (lane == 31u) sums[sg] = ps;
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  const uint off = simd_prefix_exclusive_sum(lane < 16u ? sums[lane] : 0u);
+  const uint off = simd_prefix_exclusive_sum(sums[lane]);
   const uint incl = ps + simd_shuffle(off, sg);
   const uint excl = incl - h;
   if (excl < SK && incl >= SK) cut = min(t + 1u, TNB);
   threadgroup_barrier(mem_flags::mem_threadgroup);
   const float ct = float(cut);
-  for (uint i = t; i < N4; i += 512u) {
+  for (uint i = t; i < N4; i += 1024u) {
     const float4 v = lg4[i];
     const float4 d = (m - v) * fTB;
     const uint base = i * 4u;
@@ -1356,12 +1356,12 @@ kernel void df2_top(device const float* lg [[buffer(0)]], device int* cand [[buf
   threadgroup_barrier(mem_flags::mem_threadgroup);
   const uint n = min(atomic_load_explicit(&cnt, memory_order_relaxed), TCAP);
   float e16 = 0.0f;
-  for (uint r = t; r < n; r += 512u) {  // exact rank among the collected rows
-    const float a = cv[r];
-    const int ai = ci[r];
+  if (t < n) {  // exact rank among the collected rows
+    const float a = cv[t];
+    const int ai = ci[t];
     uint rank = 0u;
     for (uint j = 0u; j < n; ++j) rank += cv[j] > a || (cv[j] == a && ci[j] < ai);
-    if (rank < SK) cand[k * SK + rank] = ai, cu[k * SK + rank] = a, e16 += exp2((a - m) * LOG2E);
+    if (rank < SK) cand[k * SK + rank] = ai, cu[k * SK + rank] = a, e16 = exp2((a - m) * LOG2E);
   }
   if (t >= n && t < SK) cand[k * SK + t] = 0, cu[k * SK + t] = -INFINITY;
   e16 = simd_sum(e16);
@@ -1369,7 +1369,7 @@ kernel void df2_top(device const float* lg [[buffer(0)]], device int* cand [[buf
   threadgroup_barrier(mem_flags::mem_threadgroup);
   if (t == 0u) {
     float s16 = 0.0f;
-    for (uint q = 0u; q < 16u; ++q) s16 += red[q];
+    for (uint q = 0u; q < 32u; ++q) s16 += red[q];
     cm[k] = log(s16) - log(lse_sum);
   }
 }

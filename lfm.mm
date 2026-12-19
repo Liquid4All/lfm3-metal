@@ -817,7 +817,7 @@ struct Engine {
     Dims d = dd(B, c, 1);
     d.N = DV;
     set(e, "df2_top", {{dlogits, 0}, {dcand, 0}, {dcu, 0}, {dcm, 0}}, d);
-    go(e, MTLSizeMake(B - 1, 1, 1), MTLSizeMake(512, 1, 1));
+    go(e, MTLSizeMake(B - 1, 1, 1), MTLSizeMake(1024, 1, 1));
     d.N = R, d.K = nodes;
     set(e, "df2_lattice", {{dm.buf, dm.at("sel_pred")}, {dm.buf, dm.at("sel_succ")}, {dhp, 0}, {dcand, 0}, {dcu, 0}, {dcm, 0}, {dtok, 0},
                            {dm.buf, dm.at("dvocab")}, {dlp, 0}}, d);
