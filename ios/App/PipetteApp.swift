@@ -66,12 +66,18 @@ func gpuLine() -> String {
   return "gpu: \(gpu?.name ?? "none"), Apple10 \(gpu?.supportsFamily(.apple10) ?? false), Apple11 \(gpu?.supportsFamily(.apple11) ?? false)"
 }
 
+#if DEBUG
+let configuration = "Debug"
+#else
+let configuration = "Release"
+#endif
+
 /// What every record carries about the build and the device.
 func environment() -> [String: Any] {
   var u = utsname()
   uname(&u)
   let model = withUnsafeBytes(of: &u.machine) { String(cString: $0.bindMemory(to: CChar.self).baseAddress!) }
-  return ["commit": Bundle.main.object(forInfoDictionaryKey: "LFMCommit") as? String ?? "unknown",
+  return ["commit": Bundle.main.object(forInfoDictionaryKey: "LFMCommit") as? String ?? "unknown", "configuration": configuration,
           "device": model, "ios": ProcessInfo.processInfo.operatingSystemVersionString,
           "gpu": MTLCreateSystemDefaultDevice()?.name ?? "none", "low_power": ProcessInfo.processInfo.isLowPowerModeEnabled]
 }
@@ -106,7 +112,7 @@ func runOnce(_ o: Options, prompt: [Int32], echo: Bool) throws -> Run {
   let ctx = max(Int(o.ctx), Int(P) + Int(o.n) + 64)
   guard ctx <= Int(Int32.max) - 64 else { throw Failure(description: "-n and --ctx: at most \(Int32.max - 64) positions") }
   let t0 = ContinuousClock.now
-  guard let e = lfm_open(files.appendingPathComponent("model.bin").path, draft, Int32(ctx), P, &err, errLen) else {
+  guard let e = lfm_open(files.appendingPathComponent("model.bin").path, draft, Int32(ctx), P, o.nodes, &err, errLen) else {
     throw Failure(description: String(cString: err))
   }
   defer { lfm_close(e) }
@@ -228,7 +234,7 @@ func status() -> String {
     return "\(name) " + ((attrs?[.size] as? Int64).map { ByteCountFormatter.string(fromByteCount: $0, countStyle: .binary) } ?? "missing")
   }
   let env = environment()
-  return ["build: \(env["commit"]!), \(env["device"]!), \(env["ios"]!), low power \(env["low_power"]!)",
+  return ["build: \(env["commit"]!) \(configuration), \(env["device"]!), \(env["ios"]!), low power \(env["low_power"]!)",
           "files: " + sizes.joined(separator: ", "), gpuLine(), "power: " + powerWord(batteryState()),
           "readiness now: " + Reading.now().summary(), memory()]
     .joined(separator: "\n")

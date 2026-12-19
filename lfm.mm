@@ -117,7 +117,7 @@ static Model load(id<MTLDevice> dev, const char* path) {
       m.cfg[k] = v;
     }
   }
-  m.H =m.i("hidden"), m.L = m.i("layers"), m.Hq = m.i("heads"), m.Hkv = m.i("kv_heads"), m.D = m.i("head_dim");
+  m.H = m.i("hidden"), m.L = m.i("layers"), m.Hq = m.i("heads"), m.Hkv = m.i("kv_heads"), m.D = m.i("head_dim");
   m.I = m.i("intermediate"), m.V = m.i("vocab"), m.window = m.i("window"), m.eps = std::stof(m.cfg["eps"]);
   m.types = m.cfg["layer_types"];
   m.group = m.cfg.count("group") ? m.i("group") : 0;
@@ -1102,10 +1102,11 @@ static void fail(const std::exception& x, char* err, size_t err_len) {
 }
 
 // The pools sit outside the try: a pool left by an exception is not drained.
-lfm_engine* lfm_open(const char* model, const char* draft, int ctx, int max_prompt, char* err, size_t err_len) {
+lfm_engine* lfm_open(const char* model, const char* draft, int ctx, int max_prompt, int nodes, char* err, size_t err_len) {
   @autoreleasepool {
     try {
-      return new lfm_engine{{model, ctx, std::max(max_prompt, 64), draft}, ctx, max_prompt};
+      if (nodes < 1 || nodes > VMAX - 1) die("nodes: 1 .. " + std::to_string(VMAX - 1));
+      return new lfm_engine{{model, ctx, std::max(max_prompt, 64), draft, nodes}, ctx, max_prompt};
     } catch (const std::exception& x) {
       fail(x, err, err_len);
       return nullptr;
