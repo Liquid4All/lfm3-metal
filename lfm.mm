@@ -681,6 +681,7 @@ struct Engine {
       matmul(e, m, "head", x, xo, logits, rows, m.V, H, "_f32");
       Dims dl = d;
       dl.xn = 1;
+      dl.nsplit = sampling ? 32 : 0;  // sampling only needs lo32 (0: greedy needs lo)
       set(e, "head_lo", {{logits, 0}, err, {x, xo}, {lo, 0}}, dl);
       [e setBuffer:xnb offset:xo / (m.H * 2) * 4 atIndex:5];
       [e setBuffer:lo32 offset:0 atIndex:6];

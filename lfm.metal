@@ -582,9 +582,6 @@ kernel void head_lo(device const float* lq [[buffer(0)]], device const half* E [
   const uint i = g * HC + t;
   const float l = i < p.N ? lq[i] : -INFINITY;
   const float b = simd_max(i < p.N ? l - float(E[i]) * r : -INFINITY);
-  if (lane == 0) lb[sg] = b;
-  float best = l;
-  int idx = int(i);
   {
     float sb = l;
     int si = int(i);
@@ -592,6 +589,10 @@ kernel void head_lo(device const float* lq [[buffer(0)]], device const half* E [
     const uint n32 = (p.N + 31) / 32, c32 = g * (HC / 32) + sg;
     if (lane == 0 && c32 < n32) lo32[gr.y * n32 + c32] = float4(b, sb, as_type<float>(si), r);
   }
+  if (p.nsplit == 32u) return;  // sampling only needs lo32: zero barriers, no lo write
+  if (lane == 0) lb[sg] = b;
+  float best = l;
+  int idx = int(i);
   tg_argmax(best, idx, bv, bi, sg, lane, HC / 32);  // its barrier publishes lb
   if (t == 0) {
     float bl = lb[0];
@@ -638,29 +639,35 @@ kernel void head_bound(device const float4* lo [[buffer(0)]], device const half*
   }
 }
 
-// One threadgroup (8 simdgroups) per 256-row chunk per row: skips empty chunks, uses 1-row/SG fast path when n < 4
-// (avoiding 4x redundant dot products on sparse chunks), and 4-row/SG batching when n >= 4. Grid (nch, rows).
+// One threadgroup (8 simdgroups) per 256-row chunk per row: 1-barrier atomic-free empty-chunk exit,
+// 1-row/SG fast path when n < 4, and 4-row/SG batching when n >= 4. Grid (nch, rows).
 kernel void head_rescore(device const float* lq [[buffer(0)]], device const half* E [[buffer(1)]], device const float2* hb [[buffer(2)]],
                          device const half* W [[buffer(3)]], device const half* x [[buffer(4)]], device float2* part [[buffer(5)]],
                          constant Dims& p [[buffer(6)]], uint2 gr [[threadgroup_position_in_grid]], uint t [[thread_index_in_threadgroup]],
                          uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
   threadgroup float bv[8];
   threadgroup int bi[8];
-  threadgroup uint list[HC + 4];
-  threadgroup atomic_uint count;
+  threadgroup uint list[HC + 4], sg_cnt[8];
   const uint g = gr.x, nch = (p.N + HC - 1) / HC;
   lq += size_t(gr.y) * p.N, x += size_t(gr.y) * p.K, part += size_t(gr.y) * nch;
   const float L = hb[gr.y].x, r = hb[gr.y].y;
   const uint i = g * HC + t;
-  if (t == 0u) atomic_store_explicit(&count, 0u, memory_order_relaxed);
+  const bool keep = i < p.N && lq[i] + float(E[i]) * r >= L;
+  const uint l_cnt = simd_sum(uint(keep));
+  const uint l_off = simd_prefix_exclusive_sum(uint(keep));
+  if (lane == 0u) sg_cnt[sg] = l_cnt;
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  if (i < p.N && lq[i] + float(E[i]) * r >= L) list[atomic_fetch_add_explicit(&count, 1u, memory_order_relaxed)] = i;
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  const uint n = atomic_load_explicit(&count, memory_order_relaxed);
+  uint off = 0u, n = 0u;
+  for (uint s = 0u; s < 8u; ++s) {
+    if (s < sg) off += sg_cnt[s];
+    n += sg_cnt[s];
+  }
   if (n == 0u) {
     if (t == 0u) part[g] = float2(-INFINITY, as_type<float>(0));
     return;
   }
+  if (keep) list[off + l_off] = i;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
   float best = -INFINITY;
   int idx = 0;
   if (n < 4u) {
@@ -2139,31 +2146,33 @@ kernel void topk_list(device const float2* cand [[buffer(0)]], device const uint
 }
 
 // Every row whose upper bound lq + E ||x|| reaches the bound: its fp16 logit and row into the row's candidate list
-// (only surviving v >= L are written to cand, keeping topk_list's input tiny; raw rescored counts go to cest[row]
-// for head_mode). Uses 1-row/SG path for sparse chunks (n < 4) and 4-row/SG batching for dense chunks. Grid (nch, rows).
+// (only surviving v >= L are written to cand; raw rescored counts go to cest[row] for head_mode).
+// 1-barrier atomic-free empty-chunk exit, 1-row/SG path for n < 4, 4-row/SG batching for n >= 4. Grid (nch, rows).
 kernel void head_rescore_k(device const float* lq [[buffer(0)]], device const half* E [[buffer(1)]], device const float2* hb [[buffer(2)]],
                            device const half* W [[buffer(3)]], device const half* x [[buffer(4)]], constant Dims& p [[buffer(5)]],
                            device float2* cand [[buffer(6)]], device atomic_uint* cest [[buffer(7)]], device atomic_uint* ccnt [[buffer(8)]],
                            uint2 gr [[threadgroup_position_in_grid]], uint t [[thread_index_in_threadgroup]],
                            uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
-  threadgroup uint list[HC + 4];
-  threadgroup float2 keep_buf[HC + 4];
-  threadgroup atomic_uint count, nkeep;
-  threadgroup uint base;
+  threadgroup uint list[HC + 4], sg_cnt[8];
   const uint g = gr.x, row = gr.y;
   lq += size_t(row) * p.N, x += size_t(row) * p.K;
   const float L = hb[row].x, r = hb[row].y;
   const uint i = g * HC + t;
-  if (t == 0u) {
-    atomic_store_explicit(&count, 0u, memory_order_relaxed);
-    atomic_store_explicit(&nkeep, 0u, memory_order_relaxed);
+  const bool keep = i < p.N && lq[i] + float(E[i]) * r >= L;
+  const uint l_cnt = simd_sum(uint(keep));
+  const uint l_off = simd_prefix_exclusive_sum(uint(keep));
+  if (lane == 0u) sg_cnt[sg] = l_cnt;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  uint off = 0u, n = 0u;
+  for (uint s = 0u; s < 8u; ++s) {
+    if (s < sg) off += sg_cnt[s];
+    n += sg_cnt[s];
   }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  if (i < p.N && lq[i] + float(E[i]) * r >= L) list[atomic_fetch_add_explicit(&count, 1u, memory_order_relaxed)] = i;
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  const uint n = atomic_load_explicit(&count, memory_order_relaxed);
   if (n == 0u) return;
+  if (keep) list[off + l_off] = i;
   if (t == 0u) atomic_fetch_add_explicit(&cest[row], n, memory_order_relaxed);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  device float2* cr = cand + size_t(row) * CAPC;
   if (n < 4u) {
     if (sg < n) {
       const uint row_id = list[sg];
@@ -2175,37 +2184,31 @@ kernel void head_rescore_k(device const float* lq [[buffer(0)]], device const ha
       }
       const float v = simd_sum(acc);
       if (lane == 0u && v >= L) {
-        const uint pos = atomic_fetch_add_explicit(&nkeep, 1u, memory_order_relaxed);
-        keep_buf[pos] = float2(v, as_type<float>(int(row_id)));
+        const uint pos = atomic_fetch_add_explicit(&ccnt[row], 1u, memory_order_relaxed);
+        if (pos < CAPC) cr[pos] = float2(v, as_type<float>(int(row_id)));
       }
     }
-  } else {
-    for (uint c = 4u * sg; c < n; c += 32u) {
-      uint row_id[4];
-      for (uint j = 0; j < 4u; ++j) row_id[j] = list[min(c + j, n - 1u)];
-      float acc[4] = {};
-      for (uint k = lane * 8u; k < p.K; k += 256u) {
-        const float4 x0 = float4(*(device const half4*)(x + k)), x1 = float4(*(device const half4*)(x + k + 4u));
-        for (uint j = 0; j < 4u; ++j) {
-          device const half4* w = (device const half4*)(W + size_t(row_id[j]) * p.K + k);
-          acc[j] += dot(float4(w[0]), x0) + dot(float4(w[1]), x1);
-        }
-      }
+    return;
+  }
+  for (uint c = 4u * sg; c < n; c += 32u) {
+    uint row_id[4];
+    for (uint j = 0; j < 4u; ++j) row_id[j] = list[min(c + j, n - 1u)];
+    float acc[4] = {};
+    for (uint k = lane * 8u; k < p.K; k += 256u) {
+      const float4 x0 = float4(*(device const half4*)(x + k)), x1 = float4(*(device const half4*)(x + k + 4u));
       for (uint j = 0; j < 4u; ++j) {
-        const float v = simd_sum(acc[j]);
-        if (lane == 0u && c + j < n && v >= L) {
-          const uint pos = atomic_fetch_add_explicit(&nkeep, 1u, memory_order_relaxed);
-          keep_buf[pos] = float2(v, as_type<float>(int(row_id[j])));
-        }
+        device const half4* w = (device const half4*)(W + size_t(row_id[j]) * p.K + k);
+        acc[j] += dot(float4(w[0]), x0) + dot(float4(w[1]), x1);
+      }
+    }
+    for (uint j = 0; j < 4u; ++j) {
+      const float v = simd_sum(acc[j]);
+      if (lane == 0u && c + j < n && v >= L) {
+        const uint pos = atomic_fetch_add_explicit(&ccnt[row], 1u, memory_order_relaxed);
+        if (pos < CAPC) cr[pos] = float2(v, as_type<float>(int(row_id[j])));
       }
     }
   }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  const uint nk = atomic_load_explicit(&nkeep, memory_order_relaxed);
-  if (nk == 0u) return;
-  if (t == 0u) base = atomic_fetch_add_explicit(&ccnt[row], nk, memory_order_relaxed);
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  if (t < nk && base + t < CAPC) cand[size_t(row) * CAPC + base + t] = keep_buf[t];
 }
 
 // A verify's rows from their full fp16 logits lg [row][N] (hgemm_vk_f32, the tied embedding): every token that can be
