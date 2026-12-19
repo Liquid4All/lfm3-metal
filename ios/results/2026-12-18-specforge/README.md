@@ -104,3 +104,38 @@ so the greedy and sampled drafted replies never match it.
 - **The 17 Pro was slower to finish:** it decodes slower, cools longer and finished 46 minutes after the 18 Pro (00:42 against 23:56 UTC).
 - **Load:** 142 to 206 ms (median) per run.
 - **Footprint after the load:** 2,070 to 2,115 MiB without the drafter and 2,571 to 2,618 MiB with it.
+
+## Rerun with the iOS wait and no prefetch, 2026-12-19
+
+The same bench on the same phones and files with commit 2442124. On iOS only, it waits on the command buffer instead
+of spinning a core and skips the verify prefetch. Runs started from 03:22 UTC; the last one started at 04:59 UTC (17 Pro)
+and 04:14 UTC (18 Pro).
+
+iPhone 17 Pro, tok/s (tokens per verify):
+
+| set | plain-card | dflash2 | dflash2-card |
+|---|---:|---:|---:|
+| mtbench | 70.9 | 243.2 (4.81) | 204.4 (4.10) |
+| gsm8k | 70.7 | 302.8 (6.14) | 283.7 (5.70) |
+| humaneval | 67.9 | 254.9 (5.35) | 224.1 (4.76) |
+| math500 | 67.5 | 271.7 (5.86) | 238.2 (5.17) |
+| mbpp | 69.8 | 264.7 (5.53) | 241.5 (5.08) |
+| all | 68.9 | 265.7 (5.54) | 234.7 (4.94) |
+
+iPhone 18 Pro, tok/s (tokens per verify):
+
+| set | plain-card | dflash2 | dflash2-card |
+|---|---:|---:|---:|
+| mtbench | 106.8 | 368.8 (4.81) | 308.4 (4.10) |
+| gsm8k | 106.6 | 461.1 (6.14) | 428.3 (5.70) |
+| humaneval | 104.4 | 395.0 (5.35) | 346.4 (4.76) |
+| math500 | 104.2 | 423.9 (5.86) | 370.4 (5.17) |
+| mbpp | 105.6 | 407.3 (5.53) | 370.0 (5.08) |
+| all | 105.2 | 409.6 (5.54) | 360.6 (4.94) |
+
+- **Same tokens as the first run:** all 150 replies on each phone have the token ids of the 2026-12-18 run.
+- **Faster drafted setups, same plain:**
+  - 17 Pro: `dflash2` 243.7 to 265.7 (+9.0%), `dflash2-card` 215.3 to 234.7 (+9.0%),
+  - 18 Pro: `dflash2` 382.7 to 409.6 (+7.0%), `dflash2-card` 337.5 to 360.6 (+6.8%).
+- **Gate wait:** 3,598 s against 2,000 s of decode on the 17 Pro, 1,621 s against 1,306 s on the 18 Pro (4,169 s and
+  2,114 s before).
