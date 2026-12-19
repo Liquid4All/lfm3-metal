@@ -633,7 +633,7 @@ struct Engine {
       Dims ds = dims(m.V, H, verify ? head_pos0 : pos + 1, rows);
       ds.verify = verify, ds.tree = verify && tree, ds.dyn = cyc && verify, ds.nsplit = 32, ds.xn = update_hm;
       set(e, "topk_list", {{cand, 0}, {ccnt, 0}, {sdp, 0}, {m.buf, m.at("embed")}, {x, xo}, {tokens, 0}, {tr, 0}, {sdt, 0}, {cest, 0}, {hmode, 0}}, ds);
-      go(e, MTLSizeMake(rows, 1, 1), MTLSizeMake(256, 1, 1));
+      go(e, MTLSizeMake(rows, 1, 1), MTLSizeMake(64, 1, 1));
     };
     const std::pair<id<MTLBuffer>, size_t> err{m.buf, m.at("head.err")};
     if (sampling && verify && rows <= 16) {  // a sampled verify: both heads encoded, one of them with an empty grid
