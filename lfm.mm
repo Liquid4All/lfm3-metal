@@ -451,7 +451,7 @@ struct Engine {
     const std::pair<id<MTLBuffer>, size_t> wb{mm.wq, mm.qoff.at(w)}, sb{mm.buf, mm.at(w + ".scales")};
     Dims d = dims(N, K, 0, M);
     if (M == 1) {
-      if (N <= 2048 && strcmp(epi, "_f32")) {
+      if (N <= 2048 && K > 2048 && strcmp(epi, "_f32")) {
         set(e, (std::string("qgemv_k") + epi).c_str(), {wb, sb, {in, in_off}, {out, 0}}, d);
         go(e, MTLSizeMake(N / qk_r, 1, 1), MTLSizeMake(32 * qk_s, 1, 1));
       } else {
