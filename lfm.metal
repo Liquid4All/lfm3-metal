@@ -1340,9 +1340,8 @@ kernel void add_conv_norm(device const half* o [[buffer(0)]], device float* h [[
 
 // Selector, step 1: per block row k = 1 .. M - 1 (threadgroup k - 1) the SK = 16 likeliest draft-vocabulary rows of
 // its logits (ties: lower row) -> cand [M][SK], their logits -> cu [M][SK], and log(their softmax mass) -> cm [M].
-// A histogram of max - logit in 1/TB steps finds the fewest whole bins holding >= 16 rows; those
-// rows (a few dozen) are ranked exactly. Dims: N = DV, M = block rows. 1024 threads, logits in registers.
-constant constexpr uint SK = 16, TOPV = 128, TB = 64, TNB = 1024, TCAP = 1024;  // (TOPV x 1024: the largest draft vocabulary)
+// Vectorized float4 loads from L2/SLC (no per-thread v[128] register spill), exp2, 5 barriers total.
+constant constexpr uint SK = 16, TB = 64, TNB = 1024, TCAP = 1024;
 kernel void df2_top(device const float* lg [[buffer(0)]], device int* cand [[buffer(1)]], device float* cu [[buffer(2)]],
                     device float* cm [[buffer(3)]], constant Dims& p [[buffer(4)]], uint tg [[threadgroup_position_in_grid]],
                     uint t [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]],
@@ -1353,129 +1352,176 @@ kernel void df2_top(device const float* lg [[buffer(0)]], device int* cand [[buf
   threadgroup atomic_uint hist[TNB];
   threadgroup atomic_uint cnt;
   threadgroup uint cut;
-  const uint k = tg + 1;
-  lg += size_t(k) * p.N;
-  float v[TOPV], m = -INFINITY;
-  const uint nv = min((p.N + 1023) / 1024, TOPV);
-  for (uint r = 0; r < nv; ++r) v[r] = t + 1024 * r < p.N ? lg[t + 1024 * r] : -INFINITY, m = max(m, v[r]);
+  const uint k = tg + 1u, N = p.N, N4 = N >> 2;
+  lg += size_t(k) * N;
+  device const float4* lg4 = (device const float4*)lg;
+  float m = -INFINITY;
+  for (uint i = t; i < N4; i += 1024u) {
+    const float4 v = lg4[i];
+    m = max(m, max(max(v.x, v.y), max(v.z, v.w)));
+  }
+  if ((N & 3u) && (N4 * 4u + t) < N) m = max(m, lg[N4 * 4u + t]);
   m = simd_max(m);
-  if (lane == 0) red[sg] = m;
+  if (lane == 0u) red[sg] = m;
   atomic_store_explicit(&hist[t], 0u, memory_order_relaxed);
-  if (t == 0) atomic_store_explicit(&cnt, 0u, memory_order_relaxed);
+  if (t == 0u) {
+    atomic_store_explicit(&cnt, 0u, memory_order_relaxed);
+    cut = TNB;
+  }
   threadgroup_barrier(mem_flags::mem_threadgroup);
   m = simd_max(red[lane]);
-  float s = 0;
-  for (uint r = 0; r < nv; ++r) {
-    s += exp(v[r] - m);
-    const float d = (m - v[r]) * float(TB);
-    if (d < float(TNB)) atomic_fetch_add_explicit(&hist[uint(d)], 1u, memory_order_relaxed);
+  float s = 0.0f;
+  const float fTB = float(TB), fTNB = float(TNB);
+  for (uint i = t; i < N4; i += 1024u) {
+    const float4 v = lg4[i];
+    const float4 e = exp2((v - m) * LOG2E);
+    s += (e.x + e.y) + (e.z + e.w);
+    const float4 d = (m - v) * fTB;
+    if (d.x < fTNB) atomic_fetch_add_explicit(&hist[uint(d.x)], 1u, memory_order_relaxed);
+    if (d.y < fTNB) atomic_fetch_add_explicit(&hist[uint(d.y)], 1u, memory_order_relaxed);
+    if (d.z < fTNB) atomic_fetch_add_explicit(&hist[uint(d.z)], 1u, memory_order_relaxed);
+    if (d.w < fTNB) atomic_fetch_add_explicit(&hist[uint(d.w)], 1u, memory_order_relaxed);
   }
-  const float lse = m + log(tg_sum(s, red, sg, lane, 32));  // (its barriers also order the histogram)
+  if ((N & 3u) && (N4 * 4u + t) < N) {
+    const float v = lg[N4 * 4u + t];
+    s += exp2((v - m) * LOG2E);
+    const float d = (m - v) * fTB;
+    if (d < fTNB) atomic_fetch_add_explicit(&hist[uint(d)], 1u, memory_order_relaxed);
+  }
+  s = simd_sum(s);
+  if (lane == 0u) red[sg] = s;
+  threadgroup_barrier(mem_flags::mem_threadgroup);  // publishes red and hist
+  const float lse_sum = simd_sum(red[lane]);
   const uint h = atomic_load_explicit(&hist[t], memory_order_relaxed), ps = simd_prefix_inclusive_sum(h);
-  if (lane == 31) sums[sg] = ps;
+  if (lane == 31u) sums[sg] = ps;
   threadgroup_barrier(mem_flags::mem_threadgroup);
   const uint off = simd_prefix_exclusive_sum(sums[lane]);
-  const uint incl = ps + simd_shuffle(off, sg);  // rows in bins 0 .. t
-  const uint few = simd_sum(uint(incl < SK));
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  if (lane == 0) sums[sg] = few;
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  if (t == 0) {
-    uint c = 0;
-    for (uint i = 0; i < 32; ++i) c += sums[i];
-    cut = min(c + 1, TNB);  // bins 0 .. c: the first prefix with >= 16 rows
-  }
+  const uint incl = ps + simd_shuffle(off, sg);
+  const uint excl = incl - h;
+  if (excl < SK && incl >= SK) cut = min(t + 1u, TNB);
   threadgroup_barrier(mem_flags::mem_threadgroup);
   const float ct = float(cut);
-  for (uint r = 0; r < nv; ++r)
-    if ((m - v[r]) * float(TB) < ct) {
+  for (uint i = t; i < N4; i += 1024u) {
+    const float4 v = lg4[i];
+    const float4 d = (m - v) * fTB;
+    const uint base = i * 4u;
+    if (d.x < ct) { const uint x = atomic_fetch_add_explicit(&cnt, 1u, memory_order_relaxed); if (x < TCAP) cv[x] = v.x, ci[x] = int(base); }
+    if (d.y < ct) { const uint x = atomic_fetch_add_explicit(&cnt, 1u, memory_order_relaxed); if (x < TCAP) cv[x] = v.y, ci[x] = int(base + 1u); }
+    if (d.z < ct) { const uint x = atomic_fetch_add_explicit(&cnt, 1u, memory_order_relaxed); if (x < TCAP) cv[x] = v.z, ci[x] = int(base + 2u); }
+    if (d.w < ct) { const uint x = atomic_fetch_add_explicit(&cnt, 1u, memory_order_relaxed); if (x < TCAP) cv[x] = v.w, ci[x] = int(base + 3u); }
+  }
+  if ((N & 3u) && (N4 * 4u + t) < N) {
+    const float v = lg[N4 * 4u + t];
+    if ((m - v) * fTB < ct) {
       const uint x = atomic_fetch_add_explicit(&cnt, 1u, memory_order_relaxed);
-      if (x < TCAP) cv[x] = v[r], ci[x] = int(t + 1024 * r);
+      if (x < TCAP) cv[x] = v, ci[x] = int(N4 * 4u + t);
     }
+  }
   threadgroup_barrier(mem_flags::mem_threadgroup);
   const uint n = min(atomic_load_explicit(&cnt, memory_order_relaxed), TCAP);
-  float e16 = 0;
+  float e16 = 0.0f;
   if (t < n) {  // exact rank among the collected rows
     const float a = cv[t];
     const int ai = ci[t];
-    uint rank = 0;
-    for (uint j = 0; j < n; ++j) rank += cv[j] > a || (cv[j] == a && ci[j] < ai);
-    if (rank < SK) cand[k * SK + rank] = ai, cu[k * SK + rank] = a, e16 = exp(a - m);
+    uint rank = 0u;
+    for (uint j = 0u; j < n; ++j) rank += cv[j] > a || (cv[j] == a && ci[j] < ai);
+    if (rank < SK) cand[k * SK + rank] = ai, cu[k * SK + rank] = a, e16 = exp2((a - m) * LOG2E);
   }
-  if (t >= n && t < SK) cand[k * SK + t] = 0, cu[k * SK + t] = -INFINITY;  // (fewer than 16 rows within range: never in practice)
-  e16 = tg_sum(e16, red, sg, lane, 32);
-  if (t == 0) cm[k] = m + log(e16) - lse;
+  if (t >= n && t < SK) cand[k * SK + t] = 0, cu[k * SK + t] = -INFINITY;
+  e16 = simd_sum(e16);
+  if (lane == 0u) red[sg] = e16;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (t == 0u) {
+    float s16 = 0.0f;
+    for (uint q = 0u; q < 32u; ++q) s16 += red[q];
+    cm[k] = log(s16) - log(lse_sum);
+  }
 }
 
-// Selector, steps 2 + 3 in one dispatch. Step 2, the lattice at block rows k = 1 .. M - 1: for predecessor p (the
-// anchor at k = 1, else candidate p of row k - 1) and candidate c of row k, s = cu[k][c] + sum_r P[pred][r] hp[k][r]
-// S[c][r]; lp[k][p][c] = log softmax_c(s) + cm[k] (log P(c | p), the top-16 mass times the selector's choice).
-// P [V][R] (by token id), S [DV][R] (by draft row), hp [M][R] (selector projection of the final hidden rows).
-// Step 3, the draft tree on one simdgroup (shuffles only): exactly the p.K likeliest paths of the lattice (best-first,
-// a child only after its parent); verify rows 1 .. K in the order taken: tokens[pos0 + row], parent / depth / ancestor
-// mask to tr. Dims: N = selector rank R, M = block rows, K = nodes. 1024 threads; lpo: the lattice.
-kernel void df2_select(device const half* P [[buffer(0)]], device const half* S [[buffer(1)]], device const half* hp [[buffer(2)]],
-                       device const int* cand [[buffer(3)]], device const float* cu [[buffer(4)]], device const float* cm [[buffer(5)]],
-                       device const int* bt [[buffer(6)]], device const int* dvocab [[buffer(7)]], device float* lpo [[buffer(8)]],
-                       constant Dims& p [[buffer(9)]], device int* tokens [[buffer(10)]], device int* tr [[buffer(11)]], ST_PARAM,
-                       uint t [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]],
-                       uint lane [[thread_index_in_simdgroup]]) {
-  threadgroup float lp[16 * SK * SK];
-  threadgroup float nl[32];
-  threadgroup int nd[32], nj[32];
-  const uint R = p.N, NE = (p.M - 1) * SK * SK;
-  for (uint i = t; i < NE; i += 1024) {  // entry i: row k = 1 + i / 256, predecessor pi, candidate c
-    const uint k = 1 + i / (SK * SK), pi = (i / SK) % SK, c = i % SK;
-    const int pred = k == 1 ? bt[0] : dvocab[cand[(k - 1) * SK + pi]];
-    device const half* pr = P + size_t(pred) * R;
-    device const half* sr = S + size_t(cand[k * SK + c]) * R;
-    device const half* hr = hp + k * R;
-    float d = 0;
-    for (uint r = 0; r < R; r += 4) {
-      const float4 a = float4(*(device const half4*)(pr + r)), h = float4(*(device const half4*)(hr + r)), b = float4(*(device const half4*)(sr + r));
-      d += dot(a * h, b);
+// Selector, step 2 (parallel across block rows k = 1 .. M - 1): grid (M - 1, 1, 1), 256 threads per TG.
+// Each TG caches P[pred] * hp[k] (float) and S[succ] (half) in TG memory in chunks of 64 along R so every
+// scattered row of P and S is read from DRAM exactly once (and all 15 block rows run across 15 cores in parallel).
+// Packed lattice output: lpo[((k - 1) * SK + pi) * SK + c].
+kernel void df2_lattice(device const half* P [[buffer(0)]], device const half* S [[buffer(1)]], device const half* hp [[buffer(2)]],
+                        device const int* cand [[buffer(3)]], device const float* cu [[buffer(4)]], device const float* cm [[buffer(5)]],
+                        device const int* bt [[buffer(6)]], device const int* dvocab [[buffer(7)]], device float* lpo [[buffer(8)]],
+                        constant Dims& p [[buffer(9)]], uint tg [[threadgroup_position_in_grid]],
+                        uint t [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+  threadgroup float sA[SK][64];
+  threadgroup half sB[SK][68];  // +4 halfs padding avoids TG bank conflicts across c = 0..15
+  const uint k = tg + 1u, R = p.N;
+  const uint pi = t >> 4, c = t & 15u;
+  const int pred = k == 1u ? bt[0] : dvocab[cand[(k - 1u) * SK + pi]];
+  const int succ = cand[k * SK + pi];  // thread (pi, c) loads row `pi` of both P and S cooperatively
+  device const half* pr = P + size_t(pred) * R;
+  device const half* sr = S + size_t(succ) * R;
+  device const half* hr = hp + size_t(k) * R;
+  float d = 0.0f;
+  for (uint r0 = 0u; r0 < R; r0 += 64u) {
+    const uint rc = min(64u, R - r0);
+    const uint col = c * 4u;
+    if (col < rc) {
+      const float4 h4 = float4(*(device const half4*)(hr + r0 + col));
+      if (k > 1u || pi == 0u) {
+        const float4 a4 = float4(*(device const half4*)(pr + r0 + col)) * h4;
+        *(threadgroup float4*)&sA[pi][col] = a4;
+      }
+      *(threadgroup half4*)&sB[pi][col] = *(device const half4*)(sr + r0 + col);
     }
-    const float s = cu[k * SK + c] + d;
-    float m = s;
-    for (uint o = 8; o > 0; o /= 2) m = max(m, simd_shuffle_xor(m, o));
-    float e = exp(s - m);
-    for (uint o = 8; o > 0; o /= 2) e += simd_shuffle_xor(e, o);
-    const float v = s - m - log(e) + cm[k];
-    lp[i] = v, lpo[(k * SK + pi) * SK + c] = v;
-  }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  if (sg != 0) return;
-  const uint N = min(p.K, 31u), D = p.M - 1, pos0 = pos0_of(p, st);
-  if (lane == 0) nl[0] = 0, nd[0] = 0, nj[0] = 0, tr[0] = -1, tr[TR_DEPTH] = 0, tr[TR_ANC] = 1;
-  simdgroup_barrier(mem_flags::mem_threadgroup);
-  uint used = 0;  // this lane's slots s = lane + 32 q (node a = s / 16, candidate c = s % 16), q < 16
-  int anc[32];
-  anc[0] = 1;
-  for (uint n = 1; n <= N; ++n) {
-    float bv = -INFINITY;
-    int bs = 0x7fffffff;
-    for (uint q = 0; q < 16; ++q) {
-      const uint s = lane + 32 * q, a = s / SK, c = s % SK;
-      if (a < n && !(used >> q & 1) && uint(nd[a]) < D) {
-        const uint k = nd[a] + 1;
-        const float v = nl[a] + lp[((k - 1) * SK + (k == 1 ? 0 : nj[a])) * SK + c];
-        if (v > bv) bv = v, bs = int(s);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (k > 1u || pi == 0u) {
+      for (uint j = 0u; j < rc; j += 4u) {
+        const float4 a4 = *(threadgroup const float4*)&sA[pi][j];
+        const float4 b4 = float4(*(threadgroup const half4*)&sB[c][j]);
+        d += dot(a4, b4);
       }
     }
-    for (uint o = 16; o > 0; o /= 2) {
+    if (r0 + 64u < R) threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+  if (k == 1u && pi != 0u) return;
+  const float s = cu[k * SK + c] + d;
+  float m = s;
+  for (uint o = 8u; o > 0u; o /= 2u) m = max(m, simd_shuffle_xor(m, o));
+  float e = exp(s - m);
+  for (uint o = 8u; o > 0u; o /= 2u) e += simd_shuffle_xor(e, o);
+  lpo[((k - 1u) * SK + pi) * SK + c] = s - m - log(e) + cm[k];
+}
+
+// Selector, step 3 (best-first draft tree): 1 simdgroup (32 threads), zero barriers. Each lane owns its private
+// column sv[q][lane] of node-candidate scores cached once when each parent node is added.
+kernel void df2_tree(device const float* lpo [[buffer(0)]], device const int* cand [[buffer(1)]],
+                     device const int* dvocab [[buffer(2)]], device int* tokens [[buffer(3)]], device int* tr [[buffer(4)]],
+                     constant Dims& p [[buffer(5)]], ST_PARAM, uint lane [[thread_index_in_simdgroup]]) {
+  threadgroup float sv[16][32];
+  const uint N = min(p.K, 31u), D = p.M - 1u, pos0 = pos0_of(p, st);
+  for (uint q = 0u; q < 16u; ++q) sv[q][lane] = -INFINITY;
+  int my_depth = 0, my_anc = 1;
+  if (lane < SK) sv[0][lane] = lpo[lane];
+  if (lane == 0u) tr[0] = -1, tr[TR_DEPTH] = 0, tr[TR_ANC] = 1;
+  for (uint n = 1u; n <= N; ++n) {
+    float bv = -INFINITY;
+    int bs = 0x7fffffff;
+    const uint qmax = (n + 1u) >> 1;
+    for (uint q = 0u; q < qmax; ++q) {
+      const float v = sv[q][lane];
+      if (v > bv) bv = v, bs = int(lane + 32u * q);
+    }
+    for (uint o = 16u; o > 0u; o /= 2u) {
       const float ov = simd_shuffle_xor(bv, o);
       const int os = simd_shuffle_xor(bs, o);
       if (ov > bv || (ov == bv && os < bs)) bv = ov, bs = os;
     }
-    if (uint(bs) % 32 == lane) used |= 1u << (uint(bs) / 32);
-    const uint pa = uint(bs) / SK, pc = uint(bs) % SK, k = nd[pa] + 1;
-    anc[n] = anc[pa] | (1 << n);
-    if (lane == 0) {
-      nl[n] = bv, nd[n] = int(k), nj[n] = int(pc);
+    if ((uint(bs) & 31u) == lane) sv[uint(bs) >> 5][lane] = -INFINITY;
+    const uint pa = uint(bs) / SK, pc = uint(bs) % SK;
+    const uint k = uint(simd_shuffle(my_depth, pa)) + 1u;
+    const int new_anc = simd_shuffle(my_anc, pa) | (1 << n);
+    if (lane == n) my_depth = int(k), my_anc = new_anc;
+    if ((lane >> 4) == (n & 1u))
+      sv[n >> 1][lane] = k < D ? bv + lpo[(k * SK + pc) * SK + (lane & 15u)] : -INFINITY;
+    if (lane == 0u) {
       tokens[pos0 + n] = dvocab[cand[k * SK + pc]];
-      tr[n] = int(pa), tr[TR_DEPTH + n] = int(k), tr[TR_ANC + n] = anc[n];
+      tr[n] = int(pa), tr[TR_DEPTH + n] = int(k), tr[TR_ANC + n] = new_anc;
     }
-    simdgroup_barrier(mem_flags::mem_threadgroup);
   }
 }
 

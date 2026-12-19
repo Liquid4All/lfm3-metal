@@ -304,7 +304,7 @@ struct Engine {
                              "short_conv_verify", "conv_commit", "short_conv_prefill", "conv_state", "qk_rope", "attn_dec", "attn_merge",
                              "attn_prefill", "attn_verify_sg", "attn_verify_sg8", "attn_merge_v", "kv_move", "tap_move",
                              "argmax_final", "head_lo", "head_bound", "head_rescore", "draft_ctx_kv", "draft_rope",
-                             "add_conv_norm", "df2_top", "df2_select", "spec_accept", "head_seed_k", "head_rescore_k", "head_full_k", "topk_list"})
+                             "add_conv_norm", "df2_top", "df2_lattice", "df2_tree", "spec_accept", "head_seed_k", "head_rescore_k", "head_full_k", "topk_list"})
       pipeline(lib, name, name);
     Lmax = ctx + 64;  // keys are read in blocks of up to 32 past the last position
     QKVG = m.Hq * m.D + 2 * m.Hkv * m.D + m.Hq;
@@ -819,11 +819,11 @@ struct Engine {
     set(e, "df2_top", {{dlogits, 0}, {dcand, 0}, {dcu, 0}, {dcm, 0}}, d);
     go(e, MTLSizeMake(B - 1, 1, 1), MTLSizeMake(1024, 1, 1));
     d.N = R, d.K = nodes;
-    set(e, "df2_select", {{dm.buf, dm.at("sel_pred")}, {dm.buf, dm.at("sel_succ")}, {dhp, 0}, {dcand, 0}, {dcu, 0}, {dcm, 0}, {dtok, 0},
-                          {dm.buf, dm.at("dvocab")}, {dlp, 0}}, d);
-    [e setBuffer:tokens offset:0 atIndex:10];
-    [e setBuffer:tr offset:0 atIndex:11];
-    go(e, MTLSizeMake(1, 1, 1), MTLSizeMake(1024, 1, 1));
+    set(e, "df2_lattice", {{dm.buf, dm.at("sel_pred")}, {dm.buf, dm.at("sel_succ")}, {dhp, 0}, {dcand, 0}, {dcu, 0}, {dcm, 0}, {dtok, 0},
+                           {dm.buf, dm.at("dvocab")}, {dlp, 0}}, d);
+    go(e, MTLSizeMake(B - 1, 1, 1), MTLSizeMake(256, 1, 1));
+    set(e, "df2_tree", {{dlp, 0}, {dcand, 0}, {dm.buf, dm.at("dvocab")}, {tokens, 0}, {tr, 0}}, d);
+    go(e, MTLSizeMake(1, 1, 1), MTLSizeMake(32, 1, 1));
   }
 
   void reset_block(int anchor) {  // the drafter's block input [anchor, mask ...]
