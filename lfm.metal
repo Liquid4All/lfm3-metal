@@ -1091,12 +1091,11 @@ kernel void attn_verify_sg(device const half* Q [[buffer(0)]], device half* Kc [
   const uint split = tg.x, hk = tg.y, pos0 = pos0_of(p, st), G4 = p.Hq / p.Hkv, rows = G4 * p.M, r0 = sg * SR;
   if (r0 >= rows) return;
   const uint kb = vkeys_begin(p, pos0), ke = vkeys_end(p, pos0);
-  const uint blocks = (ke - kb + 31) / 32;
-  const uint first = split * blocks / p.nsplit, last = (split + 1) * blocks / p.nsplit;
-  const uint s0 = kb + first * 32, s1 = min(kb + last * 32, ke);
+  const uint KS = ((ke - kb + p.nsplit - 1) / p.nsplit + 31) / 32 * 32;
+  const uint s0 = kb + split * KS, s1 = min(s0 + KS, ke);
   // lane pair (2 rr, 2 rr + 1) handles row r0 + rr, keys j = half * 16 .. + 15
   const uint rr = lane / 2, hf = lane % 2, r = r0 + rr;
-  if (first >= last && p.nsplit > 1) {
+  if (s0 >= s1 && p.nsplit > 1) {
     const size_t base = (size_t(split) * p.Hkv + hk) * QGS;
     if (hf == 0) ML[base + r] = float2(-INFINITY, 0.0f);
     return;
