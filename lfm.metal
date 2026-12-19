@@ -530,18 +530,24 @@ inline void tg_argmax(thread float& best, thread int& idx, threadgroup float* bv
   for (uint i = 1; i < nsg; ++i) best_of(best, idx, bv[i], bi[i]);
 }
 
-// The best of p.K chunks of row r: -> tokens[pos0 + 1] (one row), or vout[r] (Dims.verify).
+// The best of p.K chunks of row r: -> tokens[pos0 + 1] (one row), or vout[r] (Dims.verify). 256 threads (8 simdgroups).
 kernel void argmax_final(device const float2* part [[buffer(0)]], device int* out [[buffer(1)]], constant Dims& p [[buffer(2)]],
                          uint r [[threadgroup_position_in_grid]], uint t [[thread_index_in_threadgroup]],
                          uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
-  threadgroup float bv[32];
-  threadgroup int bi[32];
+  threadgroup float bv[8];
+  threadgroup int bi[8];
   float best = -INFINITY;
   int idx = 0;
   part += r * p.K;
-  for (uint i = t; i < p.K; i += 1024) best_of(best, idx, part[i].x, as_type<int>(part[i].y));
-  tg_argmax(best, idx, bv, bi, sg, lane, 32);
-  if (t == 0) out[p.verify ? r : p.pos0 + 1] = idx;
+  for (uint i = t; i < p.K; i += 256u) best_of(best, idx, part[i].x, as_type<int>(part[i].y));
+  for (uint o = 16u; o > 0u; o /= 2u) best_of(best, idx, simd_shuffle_down(best, o), simd_shuffle_down(idx, o));
+  if (lane == 0u) bv[sg] = best, bi[sg] = idx;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (t == 0u) {
+    best = bv[0], idx = bi[0];
+    for (uint i = 1u; i < 8u; ++i) best_of(best, idx, bv[i], bi[i]);
+    out[p.verify ? r : p.pos0 + 1] = idx;
+  }
 }
 
 // ---------------------------------------------------------------- exact greedy head from an int4 screen
@@ -594,72 +600,166 @@ kernel void head_lo(device const float* lq [[buffer(0)]], device const half* E [
   }
 }
 
-// hb = (L, ||x||). One threadgroup of 1024.
+// hb = (L, ||x||). One threadgroup of 256 (8 simdgroups).
 kernel void head_bound(device const float4* lo [[buffer(0)]], device const half* x [[buffer(1)]], device const half* W [[buffer(2)]],
                        device float2* hb [[buffer(3)]], constant Dims& p [[buffer(4)]], uint r [[threadgroup_position_in_grid]],
                        uint t [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
-  threadgroup float red[32], bv[32];
-  threadgroup int bi[32];
-  const uint C = p.nsplit ? p.nsplit : HC, nch = (p.N + C - 1) / C;  // chunks of C rows (nsplit: the head GEMM's 32-row tiles)
+  threadgroup float red[8], bv[8], rd[8];
+  threadgroup int bi[8];
+  const uint C = p.nsplit ? p.nsplit : HC, nch = (p.N + C - 1) / C;
   lo += r * nch, x += r * p.K, hb += r;
   float L = -INFINITY, best = -INFINITY;
   int idx = 0;
-  for (uint c = t; c < nch; c += 1024) {
+  for (uint c = t; c < nch; c += 256u) {
     const float4 v = lo[c];
     L = max(L, v.x);
     best_of(best, idx, v.y, as_type<int>(v.z));
   }
   L = simd_max(L);
-  if (lane == 0) red[sg] = L;
-  tg_argmax(best, idx, bv, bi, sg, lane, 32);
-  for (uint s = 0; s < 32; ++s) L = max(L, red[s]);
-  float d = 0;  // fp16 logit of the best int4 row
-  for (uint k = t; k < p.K; k += 1024) d += float(W[size_t(idx) * p.K + k]) * float(x[k]);
+  for (uint o = 16u; o > 0u; o /= 2u) best_of(best, idx, simd_shuffle_down(best, o), simd_shuffle_down(idx, o));
+  if (lane == 0u) red[sg] = L, bv[sg] = best, bi[sg] = idx;
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  d = tg_sum(d, red, sg, lane, 32);
-  if (t == 0) hb[0] = float2(max(L, d), lo[0].w);
+  L = simd_max(lane < 8u ? red[lane] : -INFINITY);
+  best = bv[0], idx = bi[0];
+  for (uint s = 1u; s < 8u; ++s) best_of(best, idx, bv[s], bi[s]);
+  float d = 0.0f;  // fp16 logit of the best int4 row (vectorized half4, 8 elements per thread)
+  device const half* w = W + size_t(idx) * p.K;
+  for (uint k = t * 8u; k < p.K; k += 2048u) {
+    d += dot(float4(*(device const half4*)(w + k)), float4(*(device const half4*)(x + k))) +
+         dot(float4(*(device const half4*)(w + k + 4u)), float4(*(device const half4*)(x + k + 4u)));
+  }
+  d = simd_sum(d);
+  if (lane == 0u) rd[sg] = d;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (t == 0u) {
+    float tot = 0.0f;
+    for (uint s = 0u; s < 8u; ++s) tot += rd[s];
+    hb[0] = float2(max(L, tot), lo[0].w);
+  }
 }
 
-// One threadgroup (8 simdgroups) per 256-row chunk: the candidate rows are listed, then each
-// simdgroup scores 4 at a time in fp16 (8 weights per lane per 256 columns).
+// One threadgroup (8 simdgroups) per 256-row chunk across up to 16 verify rows: reads E once, deduplicates W[i]
+// across rows that pass lq + E ||x|| >= L, and writes each row's chunk best to part. Grid (nch, ceil(M/16)).
 kernel void head_rescore(device const float* lq [[buffer(0)]], device const half* E [[buffer(1)]], device const float2* hb [[buffer(2)]],
                          device const half* W [[buffer(3)]], device const half* x [[buffer(4)]], device float2* part [[buffer(5)]],
                          constant Dims& p [[buffer(6)]], uint2 gr [[threadgroup_position_in_grid]], uint t [[thread_index_in_threadgroup]],
                          uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
-  threadgroup float bv[8];
-  threadgroup int bi[8];
+  threadgroup float bv[8][16], s_L[16], s_rn[16];
+  threadgroup int bi[8][16];
   threadgroup uint list[HC + 4];
+  threadgroup ushort masks[HC + 4];
   threadgroup atomic_uint count;
-  const uint g = gr.x, nch = (p.N + HC - 1) / HC;  // row gr.y
-  lq += gr.y * p.N, x += gr.y * p.K, part += gr.y * nch;
-  const float L = hb[gr.y].x, r = hb[gr.y].y;
+  const uint g = gr.x, nch = (p.N + HC - 1) / HC;
+  const uint row0 = gr.y * 16u, nr_rows = min(16u, p.M - row0);
   const uint i = g * HC + t;
-  if (t == 0) atomic_store_explicit(&count, 0, memory_order_relaxed);
+  if (t == 0u) atomic_store_explicit(&count, 0u, memory_order_relaxed);
+  if (t < nr_rows) {
+    const float2 h = hb[row0 + t];
+    s_L[t] = h.x;
+    s_rn[t] = h.y;
+  }
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  if (i < p.N && lq[i] + float(E[i]) * r >= L) list[atomic_fetch_add_explicit(&count, 1, memory_order_relaxed)] = i;
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  const uint n = atomic_load_explicit(&count, memory_order_relaxed);
-  float best = -INFINITY;
-  int idx = 0;
-  for (uint c = 4 * sg; c < n; c += 32) {
-    uint row[4];
-    for (uint j = 0; j < 4; ++j) row[j] = list[min(c + j, n - 1)];  // a short batch repeats its last row
-    float acc[4] = {};
-    for (uint k = lane * 8; k < p.K; k += 256) {
-      const float4 x0 = float4(*(device const half4*)(x + k)), x1 = float4(*(device const half4*)(x + k + 4));
-      for (uint j = 0; j < 4; ++j) {
-        device const half4* w = (device const half4*)(W + size_t(row[j]) * p.K + k);
-        acc[j] += dot(float4(w[0]), x0) + dot(float4(w[1]), x1);
+  if (nr_rows == 1u) {
+    const float L = s_L[0], r = s_rn[0];
+    if (i < p.N && lq[size_t(row0) * p.N + i] + float(E[i]) * r >= L)
+      list[atomic_fetch_add_explicit(&count, 1u, memory_order_relaxed)] = i;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint n = atomic_load_explicit(&count, memory_order_relaxed);
+    if (n == 0u) {
+      if (t == 0u) part[size_t(row0) * nch + g] = float2(-INFINITY, as_type<float>(0));
+      return;
+    }
+    device const half* xr = x + size_t(row0) * p.K;
+    float best = -INFINITY;
+    int idx = 0;
+    if (n < 4u) {
+      if (sg < n) {
+        const uint row_id = list[sg];
+        float acc = 0.0f;
+        device const half* wbase = W + size_t(row_id) * p.K;
+        for (uint k = lane * 8u; k < p.K; k += 256u) {
+          const float4 x0 = float4(*(device const half4*)(xr + k)), x1 = float4(*(device const half4*)(xr + k + 4u));
+          acc += dot(float4(*(device const half4*)(wbase + k)), x0) + dot(float4(*(device const half4*)(wbase + k + 4u)), x1);
+        }
+        best = simd_sum(acc);
+        idx = int(row_id);
+      }
+    } else {
+      for (uint c = 4u * sg; c < n; c += 32u) {
+        uint row_id[4];
+        for (uint j = 0; j < 4u; ++j) row_id[j] = list[min(c + j, n - 1u)];
+        float acc[4] = {};
+        for (uint k = lane * 8u; k < p.K; k += 256u) {
+          const float4 x0 = float4(*(device const half4*)(xr + k)), x1 = float4(*(device const half4*)(xr + k + 4u));
+          for (uint j = 0; j < 4u; ++j) {
+            device const half4* w = (device const half4*)(W + size_t(row_id[j]) * p.K + k);
+            acc[j] += dot(float4(w[0]), x0) + dot(float4(w[1]), x1);
+          }
+        }
+        for (uint j = 0; j < 4u; ++j) best_of(best, idx, simd_sum(acc[j]), int(row_id[j]));
       }
     }
-    for (uint j = 0; j < 4; ++j) best_of(best, idx, simd_sum(acc[j]), int(row[j]));
+    if (lane == 0u) bv[sg][0] = best, bi[sg][0] = idx;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (t == 0u) {
+      best = bv[0][0], idx = bi[0][0];
+      for (uint s = 1u; s < 8u; ++s) best_of(best, idx, bv[s][0], bi[s][0]);
+      part[size_t(row0) * nch + g] = float2(best, as_type<float>(idx));
+    }
+    return;
   }
-  if (lane == 0) bv[sg] = best, bi[sg] = idx;
+  uint mask = 0u;
+  if (i < p.N) {
+    const float ei = float(E[i]);
+    for (uint r = 0; r < nr_rows; ++r)
+      if (lq[size_t(row0 + r) * p.N + i] + ei * s_rn[r] >= s_L[r]) mask |= (1u << r);
+  }
+  if (mask != 0u) {
+    const uint pos = atomic_fetch_add_explicit(&count, 1u, memory_order_relaxed);
+    list[pos] = i;
+    masks[pos] = ushort(mask);
+  }
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  if (t == 0) {
-    best = bv[0], idx = bi[0];
-    for (uint s = 1; s < 8; ++s) best_of(best, idx, bv[s], bi[s]);
-    part[g] = float2(best, as_type<float>(idx));
+  const uint n = atomic_load_explicit(&count, memory_order_relaxed);
+  if (n == 0u) {
+    if (t < nr_rows) part[size_t(row0 + t) * nch + g] = float2(-INFINITY, as_type<float>(0));
+    return;
+  }
+  if (lane < nr_rows) bv[sg][lane] = -INFINITY, bi[sg][lane] = 0;
+  for (uint c = sg; c < n; c += 8u) {
+    const uint idx = list[c];
+    uint mk = uint(masks[c]);
+    device const half* wbase = W + size_t(idx) * p.K;
+    while (mk) {
+      const uint r0 = ctz(mk); mk &= mk - 1u;
+      const uint m1 = mk != 0u; const uint r1 = m1 ? ctz(mk) : r0; mk &= mk - 1u;
+      const uint m2 = mk != 0u; const uint r2 = m2 ? ctz(mk) : r0; mk &= mk - 1u;
+      const uint m3 = mk != 0u; const uint r3 = m3 ? ctz(mk) : r0; mk &= mk - 1u;
+      device const half* x0 = x + size_t(row0 + r0) * p.K;
+      device const half* x1 = x + size_t(row0 + r1) * p.K;
+      device const half* x2 = x + size_t(row0 + r2) * p.K;
+      device const half* x3 = x + size_t(row0 + r3) * p.K;
+      float a0 = 0, a1 = 0, a2 = 0, a3 = 0;
+      for (uint k = lane * 8u; k < p.K; k += 256u) {
+        const float4 w0 = float4(*(device const half4*)(wbase + k)), w1 = float4(*(device const half4*)(wbase + k + 4u));
+        a0 += dot(w0, float4(*(device const half4*)(x0 + k))) + dot(w1, float4(*(device const half4*)(x0 + k + 4u)));
+        if (m1) a1 += dot(w0, float4(*(device const half4*)(x1 + k))) + dot(w1, float4(*(device const half4*)(x1 + k + 4u)));
+        if (m2) a2 += dot(w0, float4(*(device const half4*)(x2 + k))) + dot(w1, float4(*(device const half4*)(x2 + k + 4u)));
+        if (m3) a3 += dot(w0, float4(*(device const half4*)(x3 + k))) + dot(w1, float4(*(device const half4*)(x3 + k + 4u)));
+      }
+      const float v0 = simd_sum(a0);
+      if (lane == 0u) { float tb = bv[sg][r0]; int ti = bi[sg][r0]; best_of(tb, ti, v0, int(idx)); bv[sg][r0] = tb; bi[sg][r0] = ti; }
+      if (m1) { const float v1 = simd_sum(a1); if (lane == 0u) { float tb = bv[sg][r1]; int ti = bi[sg][r1]; best_of(tb, ti, v1, int(idx)); bv[sg][r1] = tb; bi[sg][r1] = ti; } }
+      if (m2) { const float v2 = simd_sum(a2); if (lane == 0u) { float tb = bv[sg][r2]; int ti = bi[sg][r2]; best_of(tb, ti, v2, int(idx)); bv[sg][r2] = tb; bi[sg][r2] = ti; } }
+      if (m3) { const float v3 = simd_sum(a3); if (lane == 0u) { float tb = bv[sg][r3]; int ti = bi[sg][r3]; best_of(tb, ti, v3, int(idx)); bv[sg][r3] = tb; bi[sg][r3] = ti; } }
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (t < nr_rows) {
+    float best = bv[0][t];
+    int idx = bi[0][t];
+    for (uint s = 1u; s < 8u; ++s) best_of(best, idx, bv[s][t], bi[s][t]);
+    part[size_t(row0 + t) * nch + g] = float2(best, as_type<float>(idx));
   }
 }
 

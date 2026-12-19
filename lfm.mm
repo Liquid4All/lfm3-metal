@@ -703,12 +703,12 @@ struct Engine {
       return;
     }
     set(e, "head_bound", {{lo, 0}, {x, xo}, {m.buf, m.at("embed")}, {hb, 0}}, db);
-    go(e, MTLSizeMake(rows, 1, 1), MTLSizeMake(1024, 1, 1));
+    go(e, MTLSizeMake(rows, 1, 1), MTLSizeMake(256, 1, 1));
     set(e, "head_rescore", {{logits, 0}, err, {hb, 0}, {m.buf, m.at("embed")}, {x, xo}, {part, 0}}, d);
-    go(e, MTLSizeMake(nch, rows, 1), MTLSizeMake(256, 1, 1));
+    go(e, MTLSizeMake(nch, (rows + 15) / 16, 1), MTLSizeMake(256, 1, 1));
     d.K = nch;
     set(e, "argmax_final", {{part, 0}, {verify ? vout : tokens, 0}}, d);
-    go(e, MTLSizeMake(rows, 1, 1), MTLSizeMake(1024, 1, 1));
+    go(e, MTLSizeMake(rows, 1, 1), MTLSizeMake(256, 1, 1));
   }
 
   // Keeps the first n inputs of the last verify in the conv states (queued: n from st).
