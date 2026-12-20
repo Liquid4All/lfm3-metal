@@ -1101,6 +1101,10 @@ static std::unique_ptr<vis::Vision> open_vision(Engine& eng, const std::string& 
 // The pictures' features in place of the prompt's <|image|> rows: the pictures in prompt order, each taking the next
 // (hb / 32) (wb / 32) rows. Returns the tower's GPU ms.
 static double set_pictures(Engine& eng, vis::Vision& vision, const std::vector<int>& prompt, const std::vector<vis::Pic>& pics) {
+  if (prompt.size() < 2) die("a picture needs a prompt of 2 or more tokens");  // a 1-row prefill takes no given rows
+  for (auto& pc : pics)  // the resize builds dense [out][in] taps per axis: 2^24 is about 8192 x 2048
+    if (size_t(pc.W) * pc.wb > (size_t(1) << 24) || size_t(pc.H) * pc.hb > (size_t(1) << 24))
+      die("a picture: too large for its grid (" + std::to_string(pc.W) + " x " + std::to_string(pc.H) + ")");
   std::vector<int32_t> rows;
   for (int i = 0; i < int(prompt.size()); ++i)
     if (prompt[i] == vision.image_token) rows.push_back(i);
@@ -1145,7 +1149,7 @@ lfm_engine* lfm_open(const char* model, const char* draft, int ctx, int max_prom
 int lfm_open_vision(lfm_engine* e, const char* vision, const char* metal_dir, char* err, size_t err_len) {
   @autoreleasepool {
     try {
-      if (!vision || !metal_dir) die("lfm_open_vision: a vision file and a folder with vision.metal");
+      if (!e || !vision || !metal_dir) die("lfm_open_vision: an engine, a vision file and a folder with vision.metal");
       e->vision = open_vision(e->eng, vision, metal_dir);
       return 0;
     } catch (const std::exception& x) {
@@ -1160,6 +1164,7 @@ int lfm_generate(lfm_engine* e, const int* prompt, int n_prompt, const lfm_pictu
                  void (*on_token)(int token, void* user), void* user, lfm_stats* stats, char* err, size_t err_len) {
   @autoreleasepool {
     try {
+      if (!e || !prompt) die("lfm_generate: an engine and a prompt");
       id<MTLCommandBuffer> barrier = [e->eng.q commandBuffer];  // a run that threw can leave GPU work queued on st & co
       [barrier commit];
       [barrier waitUntilCompleted];

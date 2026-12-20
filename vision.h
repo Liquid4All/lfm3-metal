@@ -208,7 +208,15 @@ struct Vision {
     if (!j) fail("bad vision model header");
     for (NSString* key in j[@"config"]) cfg[key.UTF8String] = [[j[@"config"][key] description] UTF8String];
     for (NSString* key in j[@"tensors"]) off[key.UTF8String] = [j[@"tensors"][key][0] unsignedLongLongValue];
-    const size_t data = up(16 + jn, 16384), len = up(st.st_size - data, 16384);
+    const size_t data = up(16 + jn, 16384);
+    if (size_t(st.st_size) <= data) fail(path + ": no weights (a partial copy?)");
+    for (NSString* key in j[@"tensors"]) {  // fp16, as lfm.py writes them: a truncated file fails here, not on the GPU
+      NSArray* t = j[@"tensors"][key];
+      size_t bytes = 2;
+      for (NSUInteger d = 1; d < t.count; ++d) bytes *= [t[d] unsignedLongLongValue];
+      if ([t[0] unsignedLongLongValue] + bytes > size_t(st.st_size) - data) fail(path + ": " + key.UTF8String + " is past the end (a partial copy?)");
+    }
+    const size_t len = up(st.st_size - data, 16384);
     void* p = mmap(nullptr, len, PROT_READ, MAP_PRIVATE, fd, data);
     if (p == MAP_FAILED) fail("mmap failed");
     buf = [dev newBufferWithBytesNoCopy:p length:len options:MTLResourceStorageModeShared
@@ -291,20 +299,25 @@ struct Vision {
       }
       f0 += gh * gw;
     }
+    auto copy = [&](const void* p, size_t n) {
+      id<MTLBuffer> b = [dev newBufferWithBytes:p length:n options:MTLResourceStorageModeShared];
+      if (!b) fail("out of memory");
+      return b;
+    };
     id<MTLCommandBuffer> cb = [q commandBuffer];
-    enc = [cb computeCommandEncoder];
+    enc = cb ? [cb computeCommandEncoder] : nil;
+    if (!enc) fail("vision: no command buffer");
     std::vector<id<MTLBuffer>> keep;  // (alive until the command buffer completes)
+    try {  // an encoder released before endEncoding aborts the process: end it on the way out
     struct Rsz { uint32_t W_in, H_in, W_out, H_out, nt, shift, axis; };
     size_t off = 0;
     for (auto* pp : pics) {  // the processor's resize (width, then height) and the patches, into vpat
       const Pic& pc = *pp;
       const Pass pw = taps(pc.W, pc.wb), ph = taps(pc.H, pc.hb);
-      id<MTLBuffer> px = [dev newBufferWithBytes:pc.px.data() length:pc.px.size() options:MTLResourceStorageModeShared];
+      id<MTLBuffer> px = copy(pc.px.data(), pc.px.size());
       id<MTLBuffer> mid = buffer(size_t(pc.H) * pc.wb * 3), out = buffer(size_t(pc.hb) * pc.wb * 3);
-      id<MTLBuffer> lw = [dev newBufferWithBytes:pw.lo.data() length:pw.lo.size() * 4 options:MTLResourceStorageModeShared];
-      id<MTLBuffer> qw = [dev newBufferWithBytes:pw.q.data() length:pw.q.size() * 4 options:MTLResourceStorageModeShared];
-      id<MTLBuffer> lh = [dev newBufferWithBytes:ph.lo.data() length:ph.lo.size() * 4 options:MTLResourceStorageModeShared];
-      id<MTLBuffer> qh = [dev newBufferWithBytes:ph.q.data() length:ph.q.size() * 4 options:MTLResourceStorageModeShared];
+      id<MTLBuffer> lw = copy(pw.lo.data(), pw.lo.size() * 4), qw = copy(pw.q.data(), pw.q.size() * 4);
+      id<MTLBuffer> lh = copy(ph.lo.data(), ph.lo.size() * 4), qh = copy(ph.q.data(), ph.q.size() * 4);
       keep.insert(keep.end(), {px, mid, out, lw, qw, lh, qh});
       Rsz a{uint32_t(pc.W), uint32_t(pc.H), uint32_t(pc.wb), uint32_t(pc.H), uint32_t(pw.nt), uint32_t(pw.shift), 1};
       [enc setComputePipelineState:k.at("rsz_pass")];
@@ -325,6 +338,11 @@ struct Vision {
       off += size_t(pc.hb) * pc.wb / 256;
     }
     tower(N);
+    } catch (...) {
+      [enc endEncoding];
+      enc = nil;
+      throw;
+    }
     [enc endEncoding];
     [cb commit];
     [cb waitUntilCompleted];
