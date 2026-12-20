@@ -190,18 +190,12 @@ struct Engine {
   int conv_tg = 128;  // verify short conv: threads per threadgroup
   int vsplit = 32;    // verify / draft attention: keys per split
   id<MTLBuffer> xnb;  // ||x|| per row of the last norm (the head's bounds)
-  // The decode matvec's activation correction, one value per group of 32 of x [64]: written by the norms of a
-  // one-row forward (rmsnorm with Dims.xn, residual_norm_256 with M = 1) together with x. xcorr_valid: xcorr is for
-  // the x in the buffer now. Only those norms may leave it true: whatever else writes x must clear it, or the
-  // matvec (qgemv_c) reads the correction of another x and the logits are wrong without any error.
-  id<MTLBuffer> xcorr;
-  bool xcorr_valid = false;
   id<MTLBuffer> h, x, bcx, y, o, qkvg, Q, att, ff, logits, dlogits, part, tokens, Op, ML, cstate, lo, hb;
   id<MTLBuffer> emb_rows, emb_feat;  // prompt rows whose embedding is given (a picture's features)
   int n_emb = 0;
   // DFlash2 drafter: a dynamic conv around its sublayers (conv coefficients dkc, the conv'd input dxc), and the
   // selector's top-16 candidates per block row and their lattice (dhp, dcand, dcu, dcm, dlp) for the tree
-  id<MTLBuffer> dkc, dxc, dhp, dcand, dcu, dcm, dlp;
+  id<MTLBuffer> dkc, dxc, dx_ctx, dhp, dcand, dcu, dcm, dlp;
   size_t conv_base = 0;  // a "_conv" matmul: its base kernel's offset in dm.buf
   id<MTLBuffer> kvK, kvV;            // the target's K / V caches, [attention layer][Hkv][Lmax][D] each
   std::vector<size_t> kc;             // per layer: byte offset of its K (and V) cache (attention layers)
@@ -296,10 +290,8 @@ struct Engine {
     id<MTLLibrary> lib = [dev newLibraryWithSource:src options:opts error:&err];
     if (!lib) die(std::string("kernel compilation failed: ") + err.localizedDescription.UTF8String);
     const std::string qv = "_" + std::to_string(qv_r) + "_" + std::to_string(qv_s), qk = "_" + std::to_string(qk_r) + "_" + std::to_string(qk_s);
-    for (const char* epi : {"", "_swiglu", "_f32"}) {
+    for (const char* epi : {"", "_swiglu", "_f32"})
       pipeline(lib, std::string("qgemv") + epi, std::string("qgemv") + epi + qv);
-      pipeline(lib, std::string("qgemv_c") + epi, std::string("qgemv_c") + epi + qv);
-    }
     for (const char* epi : {"", "_swiglu"}) pipeline(lib, std::string("qgemv_k") + epi, std::string("qgemv_k") + epi + qk);
     // prefill GEMM: 32 x 32 tiles, 2 groups per call; 64 x 32 for N >= 8192
     for (const char* epi : {"", "_swiglu"}) {
@@ -338,7 +330,7 @@ struct Engine {
     h = alloc(R * m.H * 4), x = alloc((R + 16) * m.H * 2), bcx = alloc(R * 3 * m.H * 2), y = alloc(R * m.H * 2), o = alloc(R * m.H * 2);
     qkvg = alloc(R * QKVG * 2), Q = alloc(R * m.Hq * m.D * 2), att = alloc(R * m.Hq * m.D * 2), ff = alloc(R * m.I * 2);
     logits = alloc(size_t(vr) * m.V * 4), part = alloc(size_t(vr) * (m.V / HC + 1) * 8), tokens = alloc(size_t(ctx + 16) * 4);
-    xnb = alloc(R * 4), xcorr = alloc(64 * 4), lo = alloc(size_t(vr) * (m.V / 32 + 1) * 16), hb = alloc(VMAX * 8);
+    xnb = alloc(R * 4), lo = alloc(size_t(vr) * (m.V / 32 + 1) * 16), hb = alloc(VMAX * 8);
     for (int l = 0; l < m.L; ++l) {
       const bool attn = m.types[l] != 'c';
       kc.push_back(attn ? size_t(nattn) * m.Hkv * Lmax * m.D * 2 : 0);
@@ -384,7 +376,7 @@ struct Engine {
         memcpy((char*)dkn.contents + l * dm.D * 2, (char*)dm.buf.contents + dm.at("L" + std::to_string(l) + ".k_norm"), dm.D * 2);
       }
       dlogits = alloc(size_t(block) * DV * 4);  // the drafter block's logits
-      dkc = alloc(VMAX * 4 * (m.H / 16) * 2), dxc = alloc(VMAX * m.H * 2);
+      dkc = alloc(VMAX * 4 * (m.H / 16) * 2), dxc = alloc(VMAX * m.H * 2), dx_ctx = alloc(VMAX * m.H * 2);
       dhp = alloc(VMAX * dm.i("sel_rank") * 2), dcand = alloc(VMAX * 16 * 4), dcu = alloc(VMAX * 16 * 4), dcm = alloc(VMAX * 4);
       dlp = alloc(VMAX * 16 * 16 * 4);
       repack(dm, /*need_wq=*/false, /*need_wt=*/true);
@@ -500,9 +492,7 @@ struct Engine {
         set(e, (std::string("qgemv_k") + epi).c_str(), {wb, sb, {in, in_off}, {out, 0}}, d);
         go(e, MTLSizeMake(N / qk_r, 1, 1), MTLSizeMake(32 * qk_s, 1, 1));
       } else {
-        const bool hc = xcorr_valid && in == x && in_off == 0 && K == m.H;
-        set(e, (std::string(hc ? "qgemv_c" : "qgemv") + epi).c_str(), {wb, sb, {in, in_off}, {out, 0}}, d);
-        [e setBuffer:xcorr offset:0 atIndex:5];
+        set(e, (std::string("qgemv") + epi).c_str(), {wb, sb, {in, in_off}, {out, 0}}, d);
         go(e, MTLSizeMake(N / (qv_r * qv_s), 1, 1), MTLSizeMake(32 * qv_s, 1, 1));
       }
     } else if (M <= 16 && mm.wt) {
@@ -534,11 +524,10 @@ struct Engine {
     d.xn = next == "final_norm";  // the last norm also gives ||x|| for the head's bounds
     if (tap_i >= 0) d.tapN = uint32_t(taps.size()) * m.H, d.tapK = tap_i * m.H;
     const char* kn = M == 1 ? "residual_norm" : M <= VMAX ? "residual_norm_v" : "residual_norm_pf";
-    const int extra = M <= VMAX ? pf_take(d, 0, M == 1 ? (32 << 10) : (64 << 10)) : 0;
+    const int extra = M <= VMAX ? pf_take(d, 0, 32 << 10) : 0;
     set(e, kn, {{o, 0}, {h, 0}, {m.buf, m.at(post)}, {m.buf, m.at(next)}, {x, 0}}, d);
     [e setBuffer:tap_i >= 0 ? tap : x offset:tap_i >= 0 ? size_t(tap_row) * taps.size() * m.H * 2 : 0 atIndex:6];
     [e setBuffer:xnb offset:0 atIndex:7];
-    [e setBuffer:xcorr offset:0 atIndex:8];
     pf_bind(e);
     go(e, MTLSizeMake(M + extra, 1, 1), MTLSizeMake(M == 1 ? res_n : M <= VMAX ? vres_n : 256, 1, 1));
   }
@@ -576,11 +565,7 @@ struct Engine {
     set(e, "embed", {{tokens, 0}, {m.buf, m.at("embed")}, {h, 0}}, de);
     go(e, MTLSizeMake(H / 256, M, 1), MTLSizeMake(256, 1, 1));
     if (n_emb && !verify && M > 1) embed_given(e, M, pos0);
-    xcorr_valid = (M == 1);
-    Dims dr0 = dims(0, 0, 0, M);
-    dr0.xn = (M == 1);
-    set(e, "rmsnorm", {{h, 0}, {m.buf, m.at("L0.op_norm")}, {x, 0}}, dr0);
-    [e setBuffer:xcorr offset:0 atIndex:4];
+    set(e, "rmsnorm", {{h, 0}, {m.buf, m.at("L0.op_norm")}, {x, 0}}, dims(0, 0, 0, M));
     go(e, MTLSizeMake(M, 1, 1), MTLSizeMake(256, 1, 1));
     for (int l = 0; l < m.L; ++l) {
       const std::string P = "L" + std::to_string(l) + ".";
@@ -795,9 +780,7 @@ struct Engine {
     if (parts & CONTEXT) {
       if (cyc) n = vrows();
       matmul(e, dm, "fc", tap, 0, y, n, H, int(taps.size()) * H);
-      xcorr_valid = false;  // (x is the drafter's from here)
       set(e, "rmsnorm_h", {{y, 0}, {dm.buf, dm.at("hidden_norm")}, {x, 0}}, dd(n, 0, 0));
-      [e setBuffer:xcorr offset:0 atIndex:4];
       go(e, MTLSizeMake(n, 1, 1), MTLSizeMake(256, 1, 1));
       matmul(e, dm, "ctx_kv", x, 0, ff, n, dm.L * KVW, H);  // [n][layer][k | v]
       Dims d = dd(n, ctx0, 2);
@@ -810,19 +793,19 @@ struct Engine {
 
   // The drafter's block [dtok[0], mask ...] at position c (queued: an offset from the anchor), its lm_head and
   // the selector (the tree's nodes to tokens[c + 1 ..] and tr).
-  void draft_block(id<MTLComputeCommandEncoder> e, int c) {
+  void draft_block(id<MTLComputeCommandEncoder> e, int c, bool after_l0_rope = false) {
     const int H = m.H, D = dm.D, B = block, KVW = 2 * dm.Hkv * D;
     auto dd = [&](int M, int pos0, unsigned dyn) {
       Dims d = dims(0, 0, pos0, M);
       d.Hq = dm.Hq, d.Hkv = dm.Hkv, d.eps = dm.eps, d.theta = std::stof(dm.cfg["theta"]), d.dyn = cyc ? dyn : 0;
       return d;
     };
-    set(e, "embed", {{dtok, 0}, {m.buf, m.at("embed")}, {h, 0}}, dims(0, 0, 0, B));
-    go(e, MTLSizeMake(H / 256, B, 1), MTLSizeMake(256, 1, 1));
-    xcorr_valid = false;  // (x is the drafter's from here)
-    set(e, "rmsnorm", {{h, 0}, {dm.buf, dm.at("L0.in_norm")}, {x, 0}}, dd(B, 0, 0));
-    [e setBuffer:xcorr offset:0 atIndex:4];
-    go(e, MTLSizeMake(B, 1, 1), MTLSizeMake(256, 1, 1));
+    if (!after_l0_rope) {
+      set(e, "embed", {{dtok, 0}, {m.buf, m.at("embed")}, {h, 0}}, dims(0, 0, 0, B));
+      go(e, MTLSizeMake(H / 256, B, 1), MTLSizeMake(256, 1, 1));
+      set(e, "rmsnorm", {{h, 0}, {dm.buf, dm.at("L0.in_norm")}, {x, 0}}, dd(B, 0, 0));
+      go(e, MTLSizeMake(B, 1, 1), MTLSizeMake(256, 1, 1));
+    }
     const size_t lstride = size_t(dm.Hkv) * Lmax * D * 2;
     const int NG4 = 4 * (H / 16);  // DFlash2 conv coefficients per row: [side][tap][group]
     auto conv_in = [&](const std::string& w) {  // dkc = x . w (both sides' coefficients), dxc = conv(x) (input side)
@@ -831,7 +814,7 @@ struct Engine {
     };
     auto conv_out_norm = [&](const std::string& w, const std::string& next) {  // h += conv(o) (output side), x = norm(h)
       Dims d = dd(B, 0, 0);
-      const int ex = pf_take(d, 0, 64 << 10);
+      const int ex = pf_take(d, 0, 32 << 10);
       set(e, "add_conv_norm", {{o, 0}, {h, 0}, {dkc, 0}, {dm.buf, dm.at(next)}, {x, 0}}, d);
       [e setBuffer:dm.buf offset:dm.at(w + "_base") + size_t(2) * H * 2 atIndex:6];
       pf_bind(e);
@@ -839,15 +822,17 @@ struct Engine {
     };
     for (int l = 0; l < dm.L; ++l) {
       const std::string P = "L" + std::to_string(l) + ".";
-      conv_in(P + "aconv");
-      matmul(e, dm, P + "qkv", dxc, 0, qkvg, B, dm.Hq * D + KVW, H);
-      Dims d = dd(B, c, 1);
-      d.K = l;
-      {
-        const int rows = pf_take(d, 3, 16 << 10, dm.Hq + 2 * dm.Hkv) / (dm.Hq + 2 * dm.Hkv);
-        set(e, "draft_rope", {{qkvg, 0}, {dqn, 0}, {dkn, 0}, {Q, 0}, {dK, 0}, {dV, 0}}, d);
-        pf_bind(e);
-        go(e, MTLSizeMake(dm.Hq + 2 * dm.Hkv, B + rows, 1), MTLSizeMake(D, 1, 1));
+      if (!(after_l0_rope && l == 0)) {
+        conv_in(P + "aconv");
+        matmul(e, dm, P + "qkv", dxc, 0, qkvg, B, dm.Hq * D + KVW, H);
+        Dims d = dd(B, c, 1);
+        d.K = l;
+        {
+          const int rows = pf_take(d, 3, 16 << 10, dm.Hq + 2 * dm.Hkv) / (dm.Hq + 2 * dm.Hkv);
+          set(e, "draft_rope", {{qkvg, 0}, {dqn, 0}, {dkn, 0}, {Q, 0}, {dK, 0}, {dV, 0}}, d);
+          pf_bind(e);
+          go(e, MTLSizeMake(dm.Hq + 2 * dm.Hkv, B + rows, 1), MTLSizeMake(D, 1, 1));
+        }
       }
       Dims da = dd(B, c, 1);
       da.draft = 1, da.verify = 1;
@@ -902,24 +887,63 @@ struct Engine {
 
   // One speculative cycle for the GPU queue, positions from st: commit, draft, verify, accept.
   // c_bound: the largest anchor position it can have.
+  // Targeted concurrent overlap for the two independent pre-attention windows (Window A: kv_move + tap_move +
+  // conv_commit; Window B: draft CONTEXT || draft BLOCK preamble up to L0.draft_rope), then serial encoder for the rest.
   id<MTLCommandBuffer> cycle(int c_bound) {
     id<MTLCommandBuffer> cb = [q commandBuffer];
-    id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
     cyc = true, c_max = c_bound;
-    encode_cycle(e);
-    cyc = false;
-    [e endEncoding];
-    [cb commit];
-    return cb;
-  }
-  void encode_cycle(id<MTLComputeCommandEncoder> e) {
-    // an accepted path that left the chain: its rows' K / V and taps move to their depth's slots
-    set(e, "kv_move", {{kvK, 0}, {kvV, 0}}, dims());  // every attention layer's heads at once
-    go(e, MTLSizeMake(1, m.Hkv * nattn, 1), MTLSizeMake(m.D, 1, 1));
-    set(e, "tap_move", {{tap, 0}}, dims(0, int(taps.size()) * m.H));
-    go(e, MTLSizeMake(taps.size() * m.H / 256, 1, 1), MTLSizeMake(256, 1, 1));
-    commit(e, 0);
-    draft(e, 0, 0, 0);
+    const int H = m.H, D = dm.D, B = block, n = vrows(), KVW = 2 * dm.Hkv * D, NG4 = 4 * (H / 16);
+    auto dd = [&](int M, int pos0, unsigned dyn) {
+      Dims d = dims(0, 0, pos0, M);
+      d.Hq = dm.Hq, d.Hkv = dm.Hkv, d.eps = dm.eps, d.theta = std::stof(dm.cfg["theta"]), d.dyn = dyn;
+      return d;
+    };
+    pfq.clear();
+    pf_on = true;
+    for (int l = 0; l < dm.L; ++l)
+      for (const char* w : {"qkv", "o_proj", "w13", "w2"}) pf_plan(dm, "L" + std::to_string(l) + "." + w);
+    pf_plan(dm, "lm_head");
+    {
+      id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+      // Wave 0: Window A (kv_move, tap_move, conv_commit) + BLOCK embed (all disjoint buffers)
+      set(ce, "kv_move", {{kvK, 0}, {kvV, 0}}, dims());
+      go(ce, MTLSizeMake(1, m.Hkv * nattn, 1), MTLSizeMake(m.D, 1, 1));
+      set(ce, "tap_move", {{tap, 0}}, dims(0, int(taps.size()) * H));
+      go(ce, MTLSizeMake(taps.size() * H / 256, 1, 1), MTLSizeMake(256, 1, 1));
+      commit(ce, 0);
+      set(ce, "embed", {{dtok, 0}, {m.buf, m.at("embed")}, {h, 0}}, dims(0, 0, 0, B));
+      go(ce, MTLSizeMake(H / 256, B, 1), MTLSizeMake(256, 1, 1));
+      [ce memoryBarrierWithScope:MTLBarrierScopeBuffers];
+      // Wave 1: CONTEXT fc (tap -> y) || BLOCK L0.in_norm (h -> x)
+      matmul(ce, dm, "fc", tap, 0, y, n, H, int(taps.size()) * H);
+      set(ce, "rmsnorm", {{h, 0}, {dm.buf, dm.at("L0.in_norm")}, {x, 0}}, dd(B, 0, 0));
+      go(ce, MTLSizeMake(B, 1, 1), MTLSizeMake(256, 1, 1));
+      [ce memoryBarrierWithScope:MTLBarrierScopeBuffers];
+      // Wave 2: CONTEXT rmsnorm_h (y -> dx_ctx) || BLOCK L0.aconv (x -> dkc, dxc)
+      set(ce, "rmsnorm_h", {{y, 0}, {dm.buf, dm.at("hidden_norm")}, {dx_ctx, 0}}, dd(n, 0, 0));
+      go(ce, MTLSizeMake(n, 1, 1), MTLSizeMake(256, 1, 1));
+      conv_base = dm.at("L0.aconv_base");
+      matmul(ce, dm, "L0.aconv", x, 0, dkc, B, NG4, H, "_conv");
+      [ce memoryBarrierWithScope:MTLBarrierScopeBuffers];
+      // Wave 3: CONTEXT ctx_kv (dx_ctx -> ff) || BLOCK L0.qkv (dxc -> qkvg)
+      matmul(ce, dm, "ctx_kv", dx_ctx, 0, ff, n, dm.L * KVW, H);
+      matmul(ce, dm, "L0.qkv", dxc, 0, qkvg, B, dm.Hq * D + KVW, H);
+      [ce memoryBarrierWithScope:MTLBarrierScopeBuffers];
+      // Wave 4: CONTEXT draft_ctx_kv (ff -> dK/dV[ST_PREV..]) || BLOCK L0.draft_rope (qkvg -> Q, dK/dV[ST_ANCHOR..])
+      Dims dctx = dd(n, 0, 2);
+      dctx.N = dm.L;
+      set(ce, "draft_ctx_kv", {{ff, 0}, {dkn, 0}, {dK, 0}, {dV, 0}}, dctx);
+      go(ce, MTLSizeMake(n, dm.L * 2 * dm.Hkv, 1), MTLSizeMake(D, 1, 1));
+      Dims dr = dd(B, 0, 1);
+      dr.K = 0;
+      const int rows = pf_take(dr, 3, 16 << 10, dm.Hq + 2 * dm.Hkv) / (dm.Hq + 2 * dm.Hkv);
+      set(ce, "draft_rope", {{qkvg, 0}, {dqn, 0}, {dkn, 0}, {Q, 0}, {dK, 0}, {dV, 0}}, dr);
+      pf_bind(ce);
+      go(ce, MTLSizeMake(dm.Hq + 2 * dm.Hkv, B + rows, 1), MTLSizeMake(D, 1, 1));
+      [ce endEncoding];
+    }
+    id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
+    draft_block(e, 0, /*after_l0_rope=*/true);
     forward(e, vrows(), 0, true);
     Dims d = dims(0, 0, 0, vrows() - 1);
     d.tree = tree;
@@ -927,6 +951,10 @@ struct Engine {
     [e setBuffer:sdp offset:0 atIndex:6];
     [e setBuffer:sdt offset:0 atIndex:7];
     go(e, MTLSizeMake(1, 1, 1), MTLSizeMake(32, 1, 1));
+    cyc = false;
+    [e endEncoding];
+    [cb commit];
+    return cb;
   }
 
   id<MTLCommandBuffer> submit(int M, int pos0, bool verify = false) {
