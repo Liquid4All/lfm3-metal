@@ -7,12 +7,25 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+		0BCE972650F1549402193A22 /* Demo.swift in Sources */ = {isa = PBXBuildFile; fileRef = AD26ACDB3B9A3263AA0E004C /* Demo.swift */; };
 		320798B730F68C8CBD01507A /* lfm.metal in Sources */ = {isa = PBXBuildFile; fileRef = 70A937ADFD9ACB1008860370 /* lfm.metal */; };
 		35ACCCDACCB00D13DE1D72A5 /* lfm.mm in Sources */ = {isa = PBXBuildFile; fileRef = 614378E5A810C94E9011023A /* lfm.mm */; };
+		39505A2C5B9D99C6173CF12A /* DemoReplayKit.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9DB816F8E353F4453EEA9528 /* DemoReplayKit.swift */; };
 		51551ED26453B1F2AFD444D1 /* PipetteApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 09B124B131427A474F6A553E /* PipetteApp.swift */; };
+		8D52493D3C6B6F9399A22285 /* AllowLocalNetwork.swift in Sources */ = {isa = PBXBuildFile; fileRef = 97913F5E23EA992E6707884F /* AllowLocalNetwork.swift */; };
 		D91FB41BE4C088E12EA2F20E /* Readiness.swift in Sources */ = {isa = PBXBuildFile; fileRef = A355AF68AEA0A5B15F7A8A94 /* Readiness.swift */; };
 		DB79E03D0EE159B3BEF4524B /* Thermal.m in Sources */ = {isa = PBXBuildFile; fileRef = 8E8FED3B0488B0D4EE443F3F /* Thermal.m */; };
 /* End PBXBuildFile section */
+
+/* Begin PBXContainerItemProxy section */
+		50E9CDBC8C181C07E93AE7D5 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = C9E405DE9CBD278A69CB0408 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = FD9550E7EB75EA86A76C7409;
+			remoteInfo = Pipette;
+		};
+/* End PBXContainerItemProxy section */
 
 /* Begin PBXFileReference section */
 		09B124B131427A474F6A553E /* PipetteApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PipetteApp.swift; sourceTree = "<group>"; };
@@ -20,8 +33,12 @@
 		1C5BF8A7ABEA64558929F13C /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
 		614378E5A810C94E9011023A /* lfm.mm */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.objcpp; path = lfm.mm; sourceTree = "<group>"; };
 		70A937ADFD9ACB1008860370 /* lfm.metal */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.metal; path = lfm.metal; sourceTree = "<group>"; };
+		79F4A92A4E617148C5767A5F /* PipetteUITests.xctest */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.cfbundle; path = PipetteUITests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		8E8FED3B0488B0D4EE443F3F /* Thermal.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = Thermal.m; sourceTree = "<group>"; };
+		97913F5E23EA992E6707884F /* AllowLocalNetwork.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AllowLocalNetwork.swift; sourceTree = "<group>"; };
+		9DB816F8E353F4453EEA9528 /* DemoReplayKit.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DemoReplayKit.swift; sourceTree = "<group>"; };
 		A355AF68AEA0A5B15F7A8A94 /* Readiness.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Readiness.swift; sourceTree = "<group>"; };
+		AD26ACDB3B9A3263AA0E004C /* Demo.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Demo.swift; sourceTree = "<group>"; };
 		BA583F03CB9A29AD6B519356 /* lfm.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = lfm.h; sourceTree = "<group>"; };
 		E70BFAE2EF844075B97C706F /* Bridging.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = Bridging.h; sourceTree = "<group>"; };
 		FC044ECFCB2BB1B69BD60691 /* Pipette.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = Pipette.app; sourceTree = BUILT_PRODUCTS_DIR; };
@@ -32,6 +49,7 @@
 			isa = PBXGroup;
 			children = (
 				FC044ECFCB2BB1B69BD60691 /* Pipette.app */,
+				79F4A92A4E617148C5767A5F /* PipetteUITests.xctest */,
 			);
 			name = Products;
 			sourceTree = "<group>";
@@ -52,14 +70,25 @@
 			children = (
 				CE036353EE9BC0B0C508A200 /* App */,
 				5958C9FDED4E03AD3277D050 /* ios */,
+				9A54EDCACB6F37A65590984F /* UITests */,
 				33DEABC020E58FD76B2A16FF /* Products */,
 			);
+			sourceTree = "<group>";
+		};
+		9A54EDCACB6F37A65590984F /* UITests */ = {
+			isa = PBXGroup;
+			children = (
+				97913F5E23EA992E6707884F /* AllowLocalNetwork.swift */,
+				9DB816F8E353F4453EEA9528 /* DemoReplayKit.swift */,
+			);
+			path = UITests;
 			sourceTree = "<group>";
 		};
 		CE036353EE9BC0B0C508A200 /* App */ = {
 			isa = PBXGroup;
 			children = (
 				E70BFAE2EF844075B97C706F /* Bridging.h */,
+				AD26ACDB3B9A3263AA0E004C /* Demo.swift */,
 				1C5BF8A7ABEA64558929F13C /* Info.plist */,
 				0D1255D99D7753BE0605952F /* Pipette.entitlements */,
 				09B124B131427A474F6A553E /* PipetteApp.swift */,
@@ -72,6 +101,24 @@
 /* End PBXGroup section */
 
 /* Begin PBXNativeTarget section */
+		12D3895D1AB86193BD935743 /* PipetteUITests */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = CB0EB4E12188781F8097A83D /* Build configuration list for PBXNativeTarget "PipetteUITests" */;
+			buildPhases = (
+				790789643D917FCABDCEEAE9 /* Sources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+				A3347A115F385464818B3716 /* PBXTargetDependency */,
+			);
+			name = PipetteUITests;
+			packageProductDependencies = (
+			);
+			productName = PipetteUITests;
+			productReference = 79F4A92A4E617148C5767A5F /* PipetteUITests.xctest */;
+			productType = "com.apple.product-type.bundle.ui-testing";
+		};
 		FD9550E7EB75EA86A76C7409 /* Pipette */ = {
 			isa = PBXNativeTarget;
 			buildConfigurationList = CF4DA6FFBA283EDA66740304 /* Build configuration list for PBXNativeTarget "Pipette" */;
@@ -98,6 +145,11 @@
 				BuildIndependentTargetsInParallel = YES;
 				LastUpgradeCheck = 1430;
 				TargetAttributes = {
+					12D3895D1AB86193BD935743 = {
+						DevelopmentTeam = 353N5JSDGZ;
+						ProvisioningStyle = Automatic;
+						TestTargetID = FD9550E7EB75EA86A76C7409;
+					};
 					FD9550E7EB75EA86A76C7409 = {
 						DevelopmentTeam = 353N5JSDGZ;
 						ProvisioningStyle = Automatic;
@@ -119,15 +171,26 @@
 			projectRoot = "";
 			targets = (
 				FD9550E7EB75EA86A76C7409 /* Pipette */,
+				12D3895D1AB86193BD935743 /* PipetteUITests */,
 			);
 		};
 /* End PBXProject section */
 
 /* Begin PBXSourcesBuildPhase section */
+		790789643D917FCABDCEEAE9 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				8D52493D3C6B6F9399A22285 /* AllowLocalNetwork.swift in Sources */,
+				39505A2C5B9D99C6173CF12A /* DemoReplayKit.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 		7C2BFA530A35BF0155A63B3C /* Sources */ = {
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				0BCE972650F1549402193A22 /* Demo.swift in Sources */,
 				51551ED26453B1F2AFD444D1 /* PipetteApp.swift in Sources */,
 				D91FB41BE4C088E12EA2F20E /* Readiness.swift in Sources */,
 				DB79E03D0EE159B3BEF4524B /* Thermal.m in Sources */,
@@ -137,6 +200,14 @@
 			runOnlyForDeploymentPostprocessing = 0;
 		};
 /* End PBXSourcesBuildPhase section */
+
+/* Begin PBXTargetDependency section */
+		A3347A115F385464818B3716 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = FD9550E7EB75EA86A76C7409 /* Pipette */;
+			targetProxy = 50E9CDBC8C181C07E93AE7D5 /* PBXContainerItemProxy */;
+		};
+/* End PBXTargetDependency section */
 
 /* Begin XCBuildConfiguration section */
 		10C098B75208DB96DF599FE1 /* Release */ = {
@@ -231,6 +302,25 @@
 			};
 			name = Release;
 		};
+		5EF07E4EDA9DA788A0FF6BC0 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				GENERATE_INFOPLIST_FILE = YES;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@loader_path/Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = "ai.liquid.liquid-pipette.uitests";
+				SDKROOT = iphoneos;
+				SUPPORTED_PLATFORMS = iphoneos;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = 1;
+				TEST_TARGET_NAME = Pipette;
+			};
+			name = Debug;
+		};
 		784BAF9DDB12922FC7019E5A /* Debug */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
@@ -297,6 +387,25 @@
 			};
 			name = Debug;
 		};
+		80FC0C0B037DD8C1C37DE561 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				GENERATE_INFOPLIST_FILE = YES;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@loader_path/Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = "ai.liquid.liquid-pipette.uitests";
+				SDKROOT = iphoneos;
+				SUPPORTED_PLATFORMS = iphoneos;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = 1;
+				TEST_TARGET_NAME = Pipette;
+			};
+			name = Release;
+		};
 		8133CF1E8D0A72710A098CC6 /* Debug */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
@@ -333,6 +442,15 @@
 /* End XCBuildConfiguration section */
 
 /* Begin XCConfigurationList section */
+		CB0EB4E12188781F8097A83D /* Build configuration list for PBXNativeTarget "PipetteUITests" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				5EF07E4EDA9DA788A0FF6BC0 /* Debug */,
+				80FC0C0B037DD8C1C37DE561 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
 		CF4DA6FFBA283EDA66740304 /* Build configuration list for PBXNativeTarget "Pipette" */ = {
 			isa = XCConfigurationList;
 			buildConfigurations = (
