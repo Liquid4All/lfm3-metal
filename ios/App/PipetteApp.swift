@@ -4,7 +4,7 @@ import UIKit
 import os
 
 // The Mac makes these files and devicectl copies them in (ios/README.md): model.bin, draft.bin, prompt.txt for run,
-// prompts.txt for bench. bench writes bench.jsonl here.
+// prompts.txt for bench, demo.json and vocab.bin for demo. bench writes bench.jsonl here, demo demo.mp4.
 let files = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0].appendingPathComponent("lfm3")
 
 struct Failure: Error, CustomStringConvertible { let description: String }
@@ -89,6 +89,7 @@ func json(_ object: [String: Any]) throws -> String {
 final class Tokens {
   var ids: [Int32] = []
   let echo: Bool
+  var onToken: ((Int32) -> Void)?
   init(echo: Bool) { self.echo = echo }
 }
 
@@ -99,7 +100,8 @@ struct Run {
 }
 
 // One run as the CLI makes it: the charger, the gate, the model loaded, the gate again, the prompt decoded.
-func runOnce(_ o: Options, prompt: [Int32], echo: Bool) throws -> Run {
+func runOnce(_ o: Options, prompt: [Int32], echo: Bool, onToken: ((Int32) -> Void)? = nil,
+             beforeGenerate: () throws -> Void = {}) throws -> Run {
   let started = ISO8601DateFormatter().string(from: Date())
   let P = Int32(prompt.count), errLen = 1024
   var err = [CChar](repeating: 0, count: errLen)
@@ -122,11 +124,14 @@ func runOnce(_ o: Options, prompt: [Int32], echo: Bool) throws -> Run {
   say(String(format: "readiness before run: ready after %.0f s, ", beforeRun.waited) + beforeRun.summary(skipThermal: o.skipThermal))
   var s = lfm_stats()
   let tokens = Tokens(echo: echo)
+  tokens.onToken = onToken
+  try beforeGenerate()
   let rc = withExtendedLifetime(tokens) {
     lfm_generate(e, prompt, P, o.n, o.eos, o.nodes, o.temp, o.topK, o.seed, o.penalty, o.warmup ? 1 : 0, { t, user in
       let box = Unmanaged<Tokens>.fromOpaque(user!).takeUnretainedValue()
       box.ids.append(t)
       if box.echo { print(t) }
+      box.onToken?(t)
     }, Unmanaged.passUnretained(tokens).toOpaque(), &s, &err, errLen)
   }
   guard rc == 0 else { throw Failure(description: String(cString: err)) }
@@ -240,9 +245,9 @@ func status() -> String {
     .joined(separator: "\n")
 }
 
-let commands = ["status", "run", "bench", "clean"]
+let commands = ["status", "run", "bench", "demo", "clean"]
 
-// The same commands from devicectl and from the screen, off the main thread: status, run and bench wait.
+// The same commands from devicectl and from the screen, off the main thread: status, run, bench and demo wait.
 func command(_ name: String, _ args: [String]) throws -> String {
   DispatchQueue.main.sync { UIApplication.shared.isIdleTimerDisabled = true }  // a lock would suspend a wait or a run
   defer { DispatchQueue.main.sync { UIApplication.shared.isIdleTimerDisabled = false } }
@@ -250,6 +255,7 @@ func command(_ name: String, _ args: [String]) throws -> String {
   case "status": return status()
   case "run": return try run(args)
   case "bench": return try bench(args)
+  case "demo": return try demo(args)
   case "clean":
     try FileManager.default.removeItem(at: files)
     return "removed \(files.path)"
@@ -284,7 +290,9 @@ struct PipetteApp: App {
     }
   }
 
-  var body: some Scene { WindowGroup { ContentView() } }
+  var body: some Scene {
+    WindowGroup { if CommandLine.arguments.contains("demo") { DemoScreen() } else { ContentView() } }
+  }
 }
 
 struct ContentView: View {

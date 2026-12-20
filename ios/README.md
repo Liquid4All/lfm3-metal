@@ -1,5 +1,7 @@
 # iOS test app
 
+![The app answering a question at 619 tokens per second on an iPhone 18 Pro, recorded by iOS](demo.gif)
+
 A test app that runs the engine on an iPhone through `lfm.h`. It decodes a prompt prepared on the Mac and reports
 the CLI's timing lines plus memory. It is text only: there is no tokenizer, no chat and no vision.
 
@@ -54,6 +56,7 @@ The app is driven headless, one command per launch, and each command exits when 
 - `status` prints the build, the files, the charger, the readiness criteria and memory.
 - `run` prints the token ids, the CLI's timing lines, the load time, memory and one JSON record.
 - `bench` runs the SpecForge benchmark below.
+- `demo` runs the recorded demo below.
 - `clean` deletes `Documents/lfm3`, results included. Run it before the phone goes back to the farm.
 
 Opened on the phone, the app shows status. Its Status, Plain, DFlash2, Bench and Clean buttons run the same commands.
@@ -96,3 +99,27 @@ python ios/bench/run.py --report bench.jsonl   # run.py's table: per set, tok/s 
 His numbers used a drafter made from `LFM3-1.7B-DFlash2-BF16.gguf`. `bf16_drafter.py` makes one from it with
 `lfm.prepare`'s steps. Its sha256 differs from his `3f6318eb...`, because his converter was removed in 4c8345a, but
 the source is the same. `lfm.prepare`'s own drafter comes from the Q4_0 GGUF, whose selector codebooks are Q8_0, so its acceptance can differ.
+
+## The demo
+
+`demo` shows one question the way `chat.py` does, with DFlash2, greedy, thinking on, and iOS records the app's screen
+(ReplayKit) into `Documents/lfm3/demo.mp4`. The phone has no tokenizer: `demo_files.py` writes the question's prompt
+ids and each token's bytes. The result lines also go to `Documents/lfm3/demo.txt`.
+
+iOS asks "Allow screen capture in LFM3?" before it records. Nobody is at the farm phones, so the UI test
+`DemoReplayKit` launches `demo` and taps Record Screen. `AllowLocalNetwork` taps Allow on the local network prompt
+Pipette leaves on the farm phones, which would cover the app. The recording leaves out the status bar, and iOS writes
+a frame only when the screen changes. `demo --no-record` runs without asking. Recording cost about 3% of the decode
+speed on the iPhone 18 Pro.
+
+```bash
+uv run python ios/bench/demo_files.py models/LFM3-1.7B models \
+  "A train leaves at 9:40 and travels 150 km at 60 km/h. When does it arrive?"   # models/demo.json, models/vocab.bin
+# copy both to Documents/lfm3/ as above, then build, install and run in one step (UDID: devicectl list devices)
+xcodebuild -project ios/Pipette.xcodeproj -scheme Pipette -configuration Release \
+  -destination platform=iOS,id=<hardware UDID> -allowProvisioningUpdates -only-testing:PipetteUITests/DemoReplayKit test
+xcrun devicectl device uninstall app --device <device> ai.liquid.liquid-pipette.uitests.xctrunner   # the test's runner only
+xcrun devicectl device copy from --device <device> --domain-type appDataContainer \
+  --domain-identifier ai.liquid.liquid-pipette --source Documents/lfm3/demo.mp4 --destination demo.mp4
+ffmpeg -i demo.mp4 -an -vf "fps=30,tpad=stop_mode=clone:stop_duration=3,scale=402:-1:flags=lanczos,split[a][b];[a]palettegen=max_colors=64[p];[b][p]paletteuse" demo.gif
+```

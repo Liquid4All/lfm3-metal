@@ -40,3 +40,19 @@ targets:
         CLANG_ENABLE_OBJC_ARC: YES
         GCC_PREPROCESSOR_DEFINITIONS: ["$(inherited)", "LFM_LIB=1"]
         MTL_LANGUAGE_REVISION: Metal40
+    scheme:
+      testTargets: [PipetteUITests]
+  PipetteUITests:
+    type: bundle.ui-testing
+    platform: iOS
+    sources: [UITests]
+    dependencies:
+      - target: Pipette
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: ai.liquid.liquid-pipette.uitests
+        TEST_TARGET_NAME: Pipette
+        GENERATE_INFOPLIST_FILE: YES
+        SWIFT_VERSION: "5.0"
+        TARGETED_DEVICE_FAMILY: "1"
+        SUPPORTED_PLATFORMS: iphoneos
