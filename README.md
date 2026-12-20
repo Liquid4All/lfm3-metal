@@ -2,12 +2,17 @@
 
 ![The chat answering a question at over 2,000 tokens per second](demo.gif)
 
-A terminal chat for LFM3-1.7B and LFM3-VL-2B on Apple silicon, with DFlash2 speculative decoding. One Metal
-engine written for batch size 1, the published GGUF files as weights.
+A Metal 4 inference engine for LFM3-1.7B and LFM3-VL-2B on Mac and iPhone, with DFlash2 speculative decoding.
+Written for batch size 1 using the published GGUF files as weights.
 
-## Run
+## Requirements
 
-Needs an M5-family Mac (Metal 4), Xcode's command line tools and [uv](https://docs.astral.sh/uv/).
+Requires Apple silicon with **Metal 4 Neural Accelerators** (`MTLGPUFamilyApple10` or newer — the per-core matrix/tensor units introduced in A19 and M5):
+
+- **Mac**: M5 / M6 family, Xcode Command Line Tools, and [uv](https://docs.astral.sh/uv/)
+- **iPhone**: iPhone 17 / 18 family (A19 / A20), iOS 27+, and Xcode
+
+## Run (Mac)
 
 ```bash
 make
@@ -22,6 +27,20 @@ prepares the engine's files in `models/`, which takes about a minute. `--plain` 
 
 `token_freq_mix.npy` holds token frequencies: the drafter proposes only the most frequent 48k (text) or 96k
 (vision) of the 128k tokens.
+
+## iPhone
+
+![LFM3-1.7B running at 619 tokens per second on an iPhone 18 Pro](ios/demo.gif)
+
+The same engine runs on iPhone (both LFM3-1.7B text and LFM3-VL-2B vision) via `lfm.h` and the iOS test app in [`ios/`](ios/README.md).
+
+SpecForge quick set (50 prompts, thinking on, up to 8,192 tokens, Q4_0 drafter, `--nodes 15`), decode tok/s (tokens per verify):
+
+| Device | plain-card | dflash2 (greedy) | dflash2-card (sampled) |
+|---|---:|---:|---:|
+| M5 Max | 444.5 | 1,608.6 (5.49) | 1,423.4 (4.92) |
+| iPhone 18 Pro | 105.7 | 432.4 (5.49) | 384.9 (4.92) |
+| iPhone 17 Pro | 69.1 | 277.2 (5.49) | 246.0 (4.92) |
 
 ## Models
 
