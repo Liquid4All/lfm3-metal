@@ -81,7 +81,9 @@ inline Pass taps(int n_in, int n_out) {
     lo[i] = std::max(long(c - support + 0.5), 0L), hi[i] = std::min(long(c + support + 0.5), long(n_in));
     width = std::max(width, hi[i] - lo[i]);
   }
-  std::vector<double> wm(size_t(n_out) * n_in, 0.0), w(width);
+  // Output i's weights only for inputs lo[i] .. hi[i] (row stride width): the rest of its row is zero, so a dense
+  // [n_out][n_in] table (4 GB for a 48 MP photo's width) holds nothing more. The arithmetic is the dense table's.
+  std::vector<double> wm(size_t(n_out) * width, 0.0), w(width);
   const double a = -0.5;
   double biggest = -1e300;
   for (int i = 0; i < n_out; ++i) {
@@ -92,9 +94,11 @@ inline Pass taps(int n_in, int n_out) {
       w[t] = x < 1 ? ((a + 2) * x - (a + 3)) * x * x + 1 : x < 2 ? (((x - 5) * x + 8) * x - 4) * a : 0.0;
     }
     const double s = np_sum(w.data(), size_t(n));
-    for (long t = 0; t < n; ++t) wm[size_t(i) * n_in + lo[i] + t] = w[t] / s;
+    for (long t = 0; t < n; ++t) wm[size_t(i) * width + t] = w[t] / s;
+    if (n < n_in) biggest = std::max(biggest, 0.0);  // (the dense row's zeros)
   }
-  for (double v : wm) biggest = std::max(biggest, v);
+  for (int i = 0; i < n_out; ++i)
+    for (long t = 0; t < hi[i] - lo[i]; ++t) biggest = std::max(biggest, wm[size_t(i) * width + t]);
   int p = 0;
   while (p < 15 && long(0.5 + biggest * double(1 << (p + 1))) < (1 << 15)) ++p;
   std::vector<long> q(wm.size());
@@ -104,10 +108,10 @@ inline Pass taps(int n_in, int n_out) {
   std::vector<int> first(n_out), last(n_out);
   for (int i = 0; i < n_out; ++i) {
     first[i] = -1;
-    for (int j = 0; j < n_in; ++j)
-      if (q[size_t(i) * n_in + j]) {
-        if (first[i] < 0) first[i] = j;
-        last[i] = j;
+    for (long t = 0; t < hi[i] - lo[i]; ++t)
+      if (q[size_t(i) * width + t]) {
+        if (first[i] < 0) first[i] = int(lo[i] + t);
+        last[i] = int(lo[i] + t);
       }
     if (first[i] < 0) fail("resize: an output with no taps");
     nt = std::max(nt, last[i] - first[i] + 1);
@@ -115,7 +119,7 @@ inline Pass taps(int n_in, int n_out) {
   P.nt = nt, P.shift = p, P.q.assign(size_t(n_out) * nt, 0);
   for (int i = 0; i < n_out; ++i) {
     P.lo[i] = first[i];
-    for (int t = 0; t < nt && first[i] + t < n_in; ++t) P.q[size_t(i) * nt + t] = int32_t(q[size_t(i) * n_in + first[i] + t]);
+    for (int t = 0; t < nt && first[i] + t < hi[i]; ++t) P.q[size_t(i) * nt + t] = int32_t(q[size_t(i) * width + first[i] + t - lo[i]]);
   }
   return P;
 }
@@ -202,19 +206,26 @@ struct Vision {
     if (pread(fd, head, 16, 0) != 16 || memcmp(head, "D1M5", 4)) fail(path + ": not a vision model file (lfm.py)");
     uint64_t jn;
     memcpy(&jn, head + 8, 8);
+    // Checked before use: a bad header fails here with an error, not with an Objective-C exception or a GPU fault.
+    if (jn > uint64_t(st.st_size) - 16) fail(path + ": the header is longer than the file");
     std::string js(jn, 0);
-    pread(fd, js.data(), jn, 16);
-    NSDictionary* j = [NSJSONSerialization JSONObjectWithData:[NSData dataWithBytes:js.data() length:jn] options:0 error:nil];
-    if (!j) fail("bad vision model header");
-    for (NSString* key in j[@"config"]) cfg[key.UTF8String] = [[j[@"config"][key] description] UTF8String];
-    for (NSString* key in j[@"tensors"]) off[key.UTF8String] = [j[@"tensors"][key][0] unsignedLongLongValue];
+    if (pread(fd, js.data(), jn, 16) != ssize_t(jn)) fail(path + ": cannot read the header");
+    id j = [NSJSONSerialization JSONObjectWithData:[NSData dataWithBytes:js.data() length:jn] options:0 error:nil];
+    auto dict = [](id x) { return [x isKindOfClass:[NSDictionary class]] ? (NSDictionary*)x : nil; };
+    NSDictionary *jc = dict(dict(j)[@"config"]), *jt = dict(dict(j)[@"tensors"]);
+    if (!jc || !jt) fail(path + ": bad vision model header");
     const size_t data = up(16 + jn, 16384);
     if (size_t(st.st_size) <= data) fail(path + ": no weights (a partial copy?)");
-    for (NSString* key in j[@"tensors"]) {  // fp16, as lfm.py writes them: a truncated file fails here, not on the GPU
-      NSArray* t = j[@"tensors"][key];
-      size_t bytes = 2;
-      for (NSUInteger d = 1; d < t.count; ++d) bytes *= [t[d] unsignedLongLongValue];
-      if ([t[0] unsignedLongLongValue] + bytes > size_t(st.st_size) - data) fail(path + ": " + key.UTF8String + " is past the end (a partial copy?)");
+    for (NSString* key in jc) cfg[key.UTF8String] = [[jc[key] description] UTF8String];
+    for (NSString* key in jt) {  // [offset, shape...] of fp16, as lfm.py writes them: a truncated file fails here
+      NSArray* t = [jt[key] isKindOfClass:[NSArray class]] ? jt[key] : nil;
+      bool ok = t.count >= 1;
+      for (id v in t) ok = ok && [v isKindOfClass:[NSNumber class]];
+      size_t end = 2;
+      for (NSUInteger d = 1; ok && d < t.count; ++d) ok = !__builtin_mul_overflow(end, size_t([t[d] unsignedLongLongValue]), &end);
+      ok = ok && !__builtin_add_overflow(end, size_t([t[0] unsignedLongLongValue]), &end) && end <= size_t(st.st_size) - data;
+      if (!ok) fail(path + ": tensor " + key.UTF8String + " is malformed or past the end (a partial copy?)");
+      off[key.UTF8String] = [t[0] unsignedLongLongValue];
     }
     const size_t len = up(st.st_size - data, 16384);
     void* p = mmap(nullptr, len, PROT_READ, MAP_PRIVATE, fd, data);

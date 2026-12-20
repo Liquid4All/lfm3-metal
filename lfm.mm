@@ -1102,9 +1102,6 @@ static std::unique_ptr<vis::Vision> open_vision(Engine& eng, const std::string& 
 // (hb / 32) (wb / 32) rows. Returns the tower's GPU ms.
 static double set_pictures(Engine& eng, vis::Vision& vision, const std::vector<int>& prompt, const std::vector<vis::Pic>& pics) {
   if (prompt.size() < 2) die("a picture needs a prompt of 2 or more tokens");  // a 1-row prefill takes no given rows
-  for (auto& pc : pics)  // the resize builds dense [out][in] taps per axis: 2^24 is about 8192 x 2048
-    if (size_t(pc.W) * pc.wb > (size_t(1) << 24) || size_t(pc.H) * pc.hb > (size_t(1) << 24))
-      die("a picture: too large for its grid (" + std::to_string(pc.W) + " x " + std::to_string(pc.H) + ")");
   std::vector<int32_t> rows;
   for (int i = 0; i < int(prompt.size()); ++i)
     if (prompt[i] == vision.image_token) rows.push_back(i);

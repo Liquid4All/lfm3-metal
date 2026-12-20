@@ -173,7 +173,10 @@ func runOnce(_ o: Options, prompt: [Int32], pictures: [Picture] = [], echo: Bool
   var lines = [gpuLine(), "power: " + powerWord(power),
                String(format: "load: %.0f ms, footprint ", loadMs) + (loaded.map { "\($0.now) MiB" } ?? "unreadable"),
                String(format: "prefill: %d tokens in %.1f ms (%.0f tok/s)", s.prompt_tokens, s.prefill_ms, Double(s.prompt_tokens) / s.prefill_ms * 1e3)]
-  if !pictures.isEmpty { lines.insert(String(format: "vision: %d pictures in %.1f ms", pictures.count, s.vision_ms), at: 3) }
+  if !pictures.isEmpty {  // the CLI's line, which chat.py reads
+    let features = pictures.reduce(0) { $0 + Int($1.hb / 32) * Int($1.wb / 32) }
+    lines.insert(String(format: "vision: %d pictures, %d features in %.1f ms", pictures.count, features, s.vision_ms), at: 3)
+  }
   if s.tokens > 1 {
     lines.append(String(format: "decode:  %d tokens in %.1f ms (%.1f tok/s)", s.tokens - 1, s.decode_ms, Double(s.tokens - 1) / s.decode_ms * 1e3))
   }
