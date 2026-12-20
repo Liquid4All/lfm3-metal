@@ -226,12 +226,12 @@ struct Vision {
 
   void alloc(int N, int nfeat) {
     const int NR_ = int(up(std::max(N, 1), 512));
-    if (NR_ > NR) {
+    if (NR_ > NR) {  // NR grows only once every buffer exists: a throw here leaves the old, consistent set
+      vpat = buffer(size_t(NR_) * 1536 * 2), vh = buffer(size_t(NR_) * VH * 4), vx = buffer(size_t(NR_) * VH * 2);
+      vu = buffer(size_t(NR_) * 3 * VH * 2), vy = buffer(size_t(NR_) * VH * 2), vo = buffer(size_t(NR_) * VH * 2);
+      vff = buffer(size_t(NR_) * VI * 2), vlo = buffer(NR_ * 4), vhi = buffer(NR_ * 4), vpos = buffer(NR_ * 8), vfi = buffer(NR_ * 16);
+      p1 = buffer(up(NR_ / 4, 128) * 4096 * 2);
       NR = NR_;
-      vpat = buffer(size_t(NR) * 1536 * 2), vh = buffer(size_t(NR) * VH * 4), vx = buffer(size_t(NR) * VH * 2);
-      vu = buffer(size_t(NR) * 3 * VH * 2), vy = buffer(size_t(NR) * VH * 2), vo = buffer(size_t(NR) * VH * 2);
-      vff = buffer(size_t(NR) * VI * 2), vlo = buffer(NR * 4), vhi = buffer(NR * 4), vpos = buffer(NR * 8), vfi = buffer(NR * 16);
-      p1 = buffer(up(NR / 4, 128) * 4096 * 2);
     }
     if (!feats || feats.length < up(std::max(nfeat, 1), 128) * H * 2) feats = buffer(up(std::max(nfeat, 1), 128) * H * 2);
   }

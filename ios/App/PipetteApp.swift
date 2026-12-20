@@ -110,7 +110,8 @@ struct Picture {
 func pictures() throws -> [Picture] {
   try String(contentsOf: files.appendingPathComponent("vl-pictures.txt"), encoding: .utf8).split(separator: "\n").map { line in
     let f = line.split(separator: " ")
-    guard f.count == 5, let w = Int32(f[1]), let h = Int32(f[2]), let hb = Int32(f[3]), let wb = Int32(f[4]) else {
+    guard f.count == 5, let w = Int32(f[1]), let h = Int32(f[2]), let hb = Int32(f[3]), let wb = Int32(f[4]),
+          (1...65536).contains(w), (1...65536).contains(h) else {  // the engine's limits, before w * h * 3
       throw Failure(description: "vl-pictures.txt: \(line)")
     }
     let rgb = [UInt8](try Data(contentsOf: files.appendingPathComponent(String(f[0]))))
@@ -219,6 +220,7 @@ let setups = [("plain-card", card), ("dflash2", ["--draft"]), ("dflash2-card", [
 /// in it are skipped, so a stopped bench resumes. --per N: the first N prompts of each set; --out NAME: another file
 /// than bench.jsonl; other flags go to each run.
 func bench(_ args: [String]) throws -> String {
+  guard !args.contains("--vl") else { throw Failure(description: "bench runs the text model only") }
   var per = Int.max, name = "bench.jsonl", extra: [String] = []
   var it = args.makeIterator()
   while let a = it.next() {

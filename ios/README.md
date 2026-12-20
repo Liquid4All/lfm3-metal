@@ -68,7 +68,8 @@ Mac's.
 
 `run --vl` runs LFM3-VL-2B: its model (`vl-model.bin`), drafter (`vl-draft.bin`) and vision tower (`vision.bin`), and
 the pictures in `vl-pictures.txt`, which take the place of the prompt's `<|image|>` rows in `vl-prompt.txt`. The app
-compiles `vision.metal` at launch, as the CLI does. Its time is the `vision:` line and the record's `vision_ms`.
+compiles `vision.metal` when it loads the model, as the CLI does; that time is in `load_ms`. The tower's GPU time is
+the `vision:` line and the record's `vision_ms`.
 
 ```bash
 uv run python -c "import lfm; print(lfm.prepare('vision'))"   # models/LFM3-VL-2B-*.bin, mmproj-LFM3-VL-2B-F16.bin

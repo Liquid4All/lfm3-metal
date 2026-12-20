@@ -1111,7 +1111,9 @@ static double set_pictures(Engine& eng, vis::Vision& vision, const std::vector<i
     die(std::to_string(rows.size()) + " <|image|> rows in the prompt for " + std::to_string(pics.size()) + " pictures of " +
         std::to_string(need) + " features");
   const double ms = vision.run(todo);
+  eng.n_emb = 0;  // set only once its buffers exist
   eng.emb_rows = [eng.dev newBufferWithBytes:rows.data() length:rows.size() * 4 options:MTLResourceStorageModeShared];
+  if (!eng.emb_rows) die("out of memory");
   eng.emb_feat = vision.feats, eng.n_emb = int(rows.size());
   return ms;
 }
@@ -1143,6 +1145,7 @@ lfm_engine* lfm_open(const char* model, const char* draft, int ctx, int max_prom
 int lfm_open_vision(lfm_engine* e, const char* vision, const char* metal_dir, char* err, size_t err_len) {
   @autoreleasepool {
     try {
+      if (!vision || !metal_dir) die("lfm_open_vision: a vision file and a folder with vision.metal");
       e->vision = open_vision(e->eng, vision, metal_dir);
       return 0;
     } catch (const std::exception& x) {
@@ -1167,10 +1170,10 @@ int lfm_generate(lfm_engine* e, const int* prompt, int n_prompt, const lfm_pictu
       const std::vector<int> p(prompt, prompt + n_prompt);
       double vision_ms = 0;
       e->eng.n_emb = 0;
+      if (n_pictures < 0 || (n_pictures > 0 && !pictures)) die("pictures: n_pictures of them");
       const bool image_rows = e->vision && std::count(p.begin(), p.end(), e->vision->image_token) > 0;
       if (n_pictures > 0 || image_rows) {  // set_pictures checks that the pictures fill the <|image|> rows
         if (!e->vision) die("pictures need lfm_open_vision");
-        if (n_pictures < 0 || (n_pictures > 0 && !pictures)) die("pictures: n_pictures of them");
         std::vector<vis::Pic> pics(n_pictures);
         for (int i = 0; i < n_pictures; ++i) {
           const lfm_picture& s = pictures[i];
