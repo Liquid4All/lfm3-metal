@@ -4,6 +4,9 @@ The same bench as `2026-12-18-specforge`, on the engine after #2 (new kernels, o
 a Release build and the repo's Q4_0 drafter. Runs started from 19:33 UTC. The 18 Pro finished at 20:58 UTC, the 17 Pro
 at 22:22 UTC.
 
+#4 came later. `2026-12-19-pr4` measures it on the phones: it leaves the speed and the `dflash2` ids as they are and
+changes 28 of the 50 `plain-card` replies.
+
 ## Setup
 
 | | iPhone 17 Pro | iPhone 18 Pro |
