@@ -71,6 +71,12 @@ the pictures in `vl-pictures.txt`, which take the place of the prompt's `<|image
 compiles `vision.metal` when it loads the model, as the CLI does; that time is in `load_ms`. The tower's GPU time is
 the `vision:` line and the record's `vision_ms`.
 
+The phone's limit is the picture's size: a picture takes one feature per 32 x 32 pixels of its grid, and iOS discards
+a GPU command buffer that runs too long. The tower commits one a layer, which lets MMSpec's largest picture (3184 x
+2070, 6,500 features) run on an iPhone 17 Pro in 6.7 s, but one layer of a 48 MP photo (8064 x 6048, 16,170
+features) still runs too long: the run fails with `vision: GPU error: Discarded`. The Mac runs it. Lifting this
+would split a layer's attention across command buffers.
+
 ```bash
 uv run python -c "import lfm; print(lfm.prepare('vision'))"   # models/LFM3-VL-2B-*.bin, mmproj-LFM3-VL-2B-F16.bin
 uv run python ios/bench/vl_files.py models/vl "Describe this picture." photo.jpg   # pictureN.rgb, vl-pictures.txt, vl-prompt.txt
