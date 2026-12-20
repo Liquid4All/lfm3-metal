@@ -12,7 +12,7 @@ struct Failure: Error, CustomStringConvertible { let description: String }
 // The CLI's flags; the model and the drafter are the files above.
 struct Options {
   let args: [String]
-  var draft = false, warmup = false, skipThermal = false
+  var draft = false, warmup = false, skipThermal = false, vl = false
   var maxWait = 300  // readiness, seconds
   var n: Int32 = 128, ctx: Int32 = 4096, nodes: Int32 = 15, topK: Int32 = 50
   var eos: Int32 = 124900  // <|im_end|>
@@ -29,6 +29,7 @@ struct Options {
     while let a = it.next() {
       switch a {
       case "--draft": draft = true
+      case "--vl": vl = true
       case "--warmup": warmup = true
       case "--skip-thermal": skipThermal = true
       case "--max-wait": maxWait = try value(a)
@@ -99,13 +100,34 @@ struct Run {
   let stats: lfm_stats
 }
 
+/// A picture as lfm.py's picture() writes it: uint8 RGB [h][w][3], and the processor's grid hb x wb.
+struct Picture {
+  let rgb: [UInt8]
+  let w, h, hb, wb: Int32
+}
+
+/// vl-pictures.txt: one "FILE W H HB WB" a line, FILE in Documents/lfm3, in prompt order.
+func pictures() throws -> [Picture] {
+  try String(contentsOf: files.appendingPathComponent("vl-pictures.txt"), encoding: .utf8).split(separator: "\n").map { line in
+    let f = line.split(separator: " ")
+    guard f.count == 5, let w = Int32(f[1]), let h = Int32(f[2]), let hb = Int32(f[3]), let wb = Int32(f[4]),
+          (1...65536).contains(w), (1...65536).contains(h) else {  // the engine's limits, before w * h * 3
+      throw Failure(description: "vl-pictures.txt: \(line)")
+    }
+    let rgb = [UInt8](try Data(contentsOf: files.appendingPathComponent(String(f[0]))))
+    guard rgb.count == Int(w) * Int(h) * 3 else { throw Failure(description: "\(f[0]) is not \(w) x \(h) x 3 bytes") }
+    return Picture(rgb: rgb, w: w, h: h, hb: hb, wb: wb)
+  }
+}
+
 // One run as the CLI makes it: the charger, the gate, the model loaded, the gate again, the prompt decoded.
-func runOnce(_ o: Options, prompt: [Int32], echo: Bool, onToken: ((Int32) -> Void)? = nil,
+// --vl: LFM3-VL (vl-model.bin, vl-draft.bin, vision.bin) with pictures.
+func runOnce(_ o: Options, prompt: [Int32], pictures: [Picture] = [], echo: Bool, onToken: ((Int32) -> Void)? = nil,
              beforeGenerate: () throws -> Void = {}) throws -> Run {
   let started = ISO8601DateFormatter().string(from: Date())
   let P = Int32(prompt.count), errLen = 1024
   var err = [CChar](repeating: 0, count: errLen)
-  let draft = o.draft ? files.appendingPathComponent("draft.bin").path : nil
+  let draft = o.draft ? files.appendingPathComponent(o.vl ? "vl-draft.bin" : "draft.bin").path : nil
   let power = try waitForExternalPower(maxWait: .seconds(o.maxWait))
   say("power: " + powerWord(power))
   let gate = { try waitUntilReady(maxWait: .seconds(o.maxWait), skipThermal: o.skipThermal) }
@@ -114,10 +136,12 @@ func runOnce(_ o: Options, prompt: [Int32], echo: Bool, onToken: ((Int32) -> Voi
   let ctx = max(Int(o.ctx), Int(P) + Int(o.n) + 64)
   guard ctx <= Int(Int32.max) - 64 else { throw Failure(description: "-n and --ctx: at most \(Int32.max - 64) positions") }
   let t0 = ContinuousClock.now
-  guard let e = lfm_open(files.appendingPathComponent("model.bin").path, draft, Int32(ctx), P, o.nodes, &err, errLen) else {
+  let model = files.appendingPathComponent(o.vl ? "vl-model.bin" : "model.bin").path
+  guard let e = lfm_open(model, draft, Int32(ctx), P, o.nodes, &err, errLen) else { throw Failure(description: String(cString: err)) }
+  defer { lfm_close(e) }
+  if o.vl, lfm_open_vision(e, files.appendingPathComponent("vision.bin").path, Bundle.main.resourcePath, &err, errLen) != 0 {
     throw Failure(description: String(cString: err))
   }
-  defer { lfm_close(e) }
   let loadMs = (ContinuousClock.now - t0) / .milliseconds(1)
   let loaded = footprint()
   let beforeRun = try gate()
@@ -126,8 +150,16 @@ func runOnce(_ o: Options, prompt: [Int32], echo: Bool, onToken: ((Int32) -> Voi
   let tokens = Tokens(echo: echo)
   tokens.onToken = onToken
   try beforeGenerate()
+  let pixels = pictures.map { p in
+    let m = UnsafeMutablePointer<UInt8>.allocate(capacity: p.rgb.count)
+    m.initialize(from: p.rgb, count: p.rgb.count)
+    return m
+  }
+  defer { pixels.forEach { $0.deallocate() } }
+  let pics = zip(pictures, pixels).map { lfm_picture(rgb: $1, w: $0.w, h: $0.h, hb: $0.hb, wb: $0.wb) }
   let rc = withExtendedLifetime(tokens) {
-    lfm_generate(e, prompt, P, o.n, o.eos, o.nodes, o.temp, o.topK, o.seed, o.penalty, o.warmup ? 1 : 0, { t, user in
+    lfm_generate(e, prompt, P, pics, Int32(pics.count), o.n, o.eos, o.nodes, o.temp, o.topK, o.seed, o.penalty,
+                 o.warmup ? 1 : 0, { t, user in
       let box = Unmanaged<Tokens>.fromOpaque(user!).takeUnretainedValue()
       box.ids.append(t)
       if box.echo { print(t) }
@@ -141,6 +173,10 @@ func runOnce(_ o: Options, prompt: [Int32], echo: Bool, onToken: ((Int32) -> Voi
   var lines = [gpuLine(), "power: " + powerWord(power),
                String(format: "load: %.0f ms, footprint ", loadMs) + (loaded.map { "\($0.now) MiB" } ?? "unreadable"),
                String(format: "prefill: %d tokens in %.1f ms (%.0f tok/s)", s.prompt_tokens, s.prefill_ms, Double(s.prompt_tokens) / s.prefill_ms * 1e3)]
+  if !pictures.isEmpty {  // the CLI's line, which chat.py reads
+    let features = pictures.reduce(0) { $0 + Int($1.hb / 32) * Int($1.wb / 32) }
+    lines.insert(String(format: "vision: %d pictures, %d features in %.1f ms", pictures.count, features, s.vision_ms), at: 3)
+  }
   if s.tokens > 1 {
     lines.append(String(format: "decode:  %d tokens in %.1f ms (%.1f tok/s)", s.tokens - 1, s.decode_ms, Double(s.tokens - 1) / s.decode_ms * 1e3))
   }
@@ -158,6 +194,7 @@ func runOnce(_ o: Options, prompt: [Int32], echo: Bool, onToken: ((Int32) -> Voi
     "tokens": tokens.ids.map(Int.init), "n": Int(max(s.tokens - 1, 0)), "seconds": s.tokens > 1 ? s.decode_ms / 1e3 : 0.0,
     "cycles": Int(s.cycles), "accepted": Int(s.accepted), "gpu_ms": s.gpu_ms,
     "prompt_tokens": Int(s.prompt_tokens), "prefill_ms": s.prefill_ms, "load_ms": loadMs,
+    "pictures": pictures.count, "vision_ms": s.vision_ms,
     "footprint_loaded_mib": loaded.map { Int($0.now) } ?? NSNull(), "peak_since_launch_mib": peak.map { Int($0.peak) } ?? NSNull(),
     "gate_before_load": beforeLoad.record, "gate_before_run": beforeRun.record, "after_run": after.record,
   ]) { $1 }
@@ -172,8 +209,9 @@ func promptIds(_ text: Substring) throws -> [Int32] {
 }
 
 func run(_ args: [String]) throws -> String {
-  let prompt = try promptIds(Substring(try String(contentsOf: files.appendingPathComponent("prompt.txt"), encoding: .utf8)))
-  let r = try runOnce(try Options(args), prompt: prompt, echo: true)
+  let o = try Options(args)
+  let text = try String(contentsOf: files.appendingPathComponent(o.vl ? "vl-prompt.txt" : "prompt.txt"), encoding: .utf8)
+  let r = try runOnce(o, prompt: try promptIds(Substring(text)), pictures: o.vl ? try pictures() : [], echo: true)
   return (r.lines + ["record: " + (try json(r.record))]).joined(separator: "\n")
 }
 
@@ -185,6 +223,7 @@ let setups = [("plain-card", card), ("dflash2", ["--draft"]), ("dflash2-card", [
 /// in it are skipped, so a stopped bench resumes. --per N: the first N prompts of each set; --out NAME: another file
 /// than bench.jsonl; other flags go to each run.
 func bench(_ args: [String]) throws -> String {
+  guard !args.contains("--vl") else { throw Failure(description: "bench runs the text model only") }
   var per = Int.max, name = "bench.jsonl", extra: [String] = []
   var it = args.makeIterator()
   while let a = it.next() {
@@ -234,7 +273,8 @@ func bench(_ args: [String]) throws -> String {
 
 // What a run needs, read without running: the build, the files, the charger, the readiness criteria once, memory.
 func status() -> String {
-  let sizes = ["model.bin", "draft.bin", "prompt.txt", "prompts.txt", "bench.jsonl"].map { name in
+  let sizes = ["model.bin", "draft.bin", "prompt.txt", "prompts.txt", "bench.jsonl", "vl-model.bin", "vl-draft.bin", "vision.bin",
+               "vl-prompt.txt", "vl-pictures.txt"].map { name in
     let attrs = try? FileManager.default.attributesOfItem(atPath: files.appendingPathComponent(name).path)
     return "\(name) " + ((attrs?[.size] as? Int64).map { ByteCountFormatter.string(fromByteCount: $0, countStyle: .binary) } ?? "missing")
   }

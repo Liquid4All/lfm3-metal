@@ -19,6 +19,13 @@ targets:
       - path: ../lfm.mm
       - path: ../lfm.h
       - path: ../lfm.metal
+    # vision.metal goes in as source and compiles at run time, as the CLI does: in default.metallib its qk_rope and
+    # residual_norm would clash with lfm.metal's, and Xcode compiles a .metal file even when it is a resource.
+    postCompileScripts:
+      - name: Copy vision.metal
+        script: cp "$SCRIPT_INPUT_FILE_0" "$SCRIPT_OUTPUT_FILE_0"
+        inputFiles: [$(SRCROOT)/../vision.metal]
+        outputFiles: [$(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/vision.metal]
     settings:
       base:
         # The internal-pipette-clients app's id: the farm iPhones are provisioned for it, and their Single App Mode

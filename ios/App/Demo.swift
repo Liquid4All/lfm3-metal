@@ -136,6 +136,7 @@ func demo(_ args: [String]) throws -> String {
 }
 
 func demoRun(_ args: [String]) throws -> String {
+  guard !args.contains("--vl") else { throw Failure(description: "demo runs the text model only") }
   let record = !args.contains("--no-record")
   let d = try JSONDecoder().decode(DemoFiles.self, from: Data(contentsOf: files.appendingPathComponent("demo.json")))
   let vocab = try Vocab(files.appendingPathComponent("vocab.bin"))

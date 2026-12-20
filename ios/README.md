@@ -3,7 +3,7 @@
 ![The app answering a question at 619 tokens per second on an iPhone 18 Pro, recorded by iOS](demo.gif)
 
 A test app that runs the engine on an iPhone through `lfm.h`. It decodes a prompt prepared on the Mac and reports
-the CLI's timing lines plus memory. It is text only: there is no tokenizer, no chat and no vision.
+the CLI's timing lines plus memory. It has no tokenizer and no chat; pictures go through LFM3-VL (`run --vl`, below).
 
 The bundle id is `ai.liquid.liquid-pipette`, the internal-pipette-clients app's. The farm iPhones are provisioned
 for that id, and their Single App Mode launches no other. Installing this app replaces Pipette on the phone but keeps
@@ -35,7 +35,7 @@ xcrun devicectl device copy to --device <device> --domain-type appDataContainer 
   --domain-identifier ai.liquid.liquid-pipette --source models/LFM3-1.7B-QAD-Q4_0.bin --destination Documents/lfm3/model.bin
 # the same for models/LFM3-1.7B-DFlash2-Q4_0.bin as Documents/lfm3/draft.bin, and prompt.txt
 xcrun devicectl device process launch --console --terminate-existing --device <device> ai.liquid.liquid-pipette \
-  run [--draft] [-n 128] [--warmup] [--nodes 15] [--temp T --top-k K --seed S --repeat-penalty R] \
+  run [--vl] [--draft] [-n 128] [--warmup] [--nodes 15] [--temp T --top-k K --seed S --repeat-penalty R] \
   [--max-wait 300] [--skip-thermal]
 ```
 
@@ -63,6 +63,28 @@ Opened on the phone, the app shows status. Its Status, Plain, DFlash2, Bench and
 
 The app's `--draft` is the CLI's `--draft DRAFT.bin --tree`. With the same flags, the phone's ids should match the
 Mac's.
+
+## Pictures
+
+`run --vl` runs LFM3-VL-2B: its model (`vl-model.bin`), drafter (`vl-draft.bin`) and vision tower (`vision.bin`), and
+the pictures in `vl-pictures.txt`, which take the place of the prompt's `<|image|>` rows in `vl-prompt.txt`. The app
+compiles `vision.metal` when it loads the model, as the CLI does; that time is in `load_ms`. The tower's GPU time is
+the `vision:` line and the record's `vision_ms`.
+
+The phone's limit is the picture's size: a picture takes one feature per 32 x 32 pixels of its grid, and iOS discards
+a GPU command buffer that runs too long. The tower commits one a layer, which lets MMSpec's largest picture (3184 x
+2070, 6,500 features) run on an iPhone 17 Pro in 6.7 s, but one layer of a 48 MP photo (8064 x 6048, 16,170
+features) still runs too long: the run fails with `vision: GPU error: Discarded`. The Mac runs it. Lifting this
+would split a layer's attention across command buffers.
+
+```bash
+uv run python -c "import lfm; print(lfm.prepare('vision'))"   # models/LFM3-VL-2B-*.bin, mmproj-LFM3-VL-2B-F16.bin
+uv run python ios/bench/vl_files.py models/vl "Describe this picture." photo.jpg   # pictureN.rgb, vl-pictures.txt, vl-prompt.txt
+# copy to Documents/lfm3/: the model as vl-model.bin, the drafter as vl-draft.bin, the mmproj file as vision.bin,
+# and everything in models/vl
+xcrun devicectl device process launch --console --terminate-existing --device <device> ai.liquid.liquid-pipette \
+  run --vl [--draft] [-n 256]
+```
 
 ## The SpecForge benchmark
 

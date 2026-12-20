@@ -124,6 +124,7 @@
 			buildConfigurationList = CF4DA6FFBA283EDA66740304 /* Build configuration list for PBXNativeTarget "Pipette" */;
 			buildPhases = (
 				7C2BFA530A35BF0155A63B3C /* Sources */,
+				4CEF15195FA6009F546BD88C /* Copy vision.metal */,
 			);
 			buildRules = (
 			);
@@ -175,6 +176,29 @@
 			);
 		};
 /* End PBXProject section */
+
+/* Begin PBXShellScriptBuildPhase section */
+		4CEF15195FA6009F546BD88C /* Copy vision.metal */ = {
+			isa = PBXShellScriptBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			inputFileListPaths = (
+			);
+			inputPaths = (
+				"$(SRCROOT)/../vision.metal",
+			);
+			name = "Copy vision.metal";
+			outputFileListPaths = (
+			);
+			outputPaths = (
+				"$(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/vision.metal",
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/sh;
+			shellScript = "cp \"$SCRIPT_INPUT_FILE_0\" \"$SCRIPT_OUTPUT_FILE_0\"";
+		};
+/* End PBXShellScriptBuildPhase section */
 
 /* Begin PBXSourcesBuildPhase section */
 		790789643D917FCABDCEEAE9 /* Sources */ = {
