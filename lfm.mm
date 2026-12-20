@@ -1147,6 +1147,7 @@ int lfm_open_vision(lfm_engine* e, const char* vision, const char* metal_dir, ch
   @autoreleasepool {
     try {
       if (!e || !vision || !metal_dir) die("lfm_open_vision: an engine, a vision file and a folder with vision.metal");
+      e->eng.n_emb = 0, e->eng.emb_rows = nil, e->eng.emb_feat = nil;  // (the old tower's features go with it)
       e->vision = open_vision(e->eng, vision, metal_dir);
       return 0;
     } catch (const std::exception& x) {
@@ -1169,9 +1170,11 @@ int lfm_generate(lfm_engine* e, const int* prompt, int n_prompt, const lfm_pictu
         die("a prompt of 1 .. max_prompt tokens, and prompt + n + 64 <= ctx");
       if (std::any_of(prompt, prompt + n_prompt, [&](int t) { return t < 0 || t >= e->eng.m.V; }))
         die("a prompt token outside the vocabulary of " + std::to_string(e->eng.m.V));
+      e->eng.tree = e->eng.spec;
+      set_decoding(e->eng, nodes, temp, top_k, seed, repeat_penalty);  // (before the tower: bad settings fail first)
       const std::vector<int> p(prompt, prompt + n_prompt);
       double vision_ms = 0;
-      e->eng.n_emb = 0;
+      e->eng.n_emb = 0, e->eng.emb_rows = nil, e->eng.emb_feat = nil;
       if (n_pictures < 0 || (n_pictures > 0 && !pictures)) die("pictures: n_pictures of them");
       const bool image_rows = e->vision && std::count(p.begin(), p.end(), e->vision->image_token) > 0;
       if (n_pictures > 0 || image_rows) {  // set_pictures checks that the pictures fill the <|image|> rows
@@ -1187,8 +1190,6 @@ int lfm_generate(lfm_engine* e, const int* prompt, int n_prompt, const lfm_pictu
         }
         vision_ms = set_pictures(e->eng, *e->vision, p, pics);
       }
-      e->eng.tree = e->eng.spec;
-      set_decoding(e->eng, nodes, temp, top_k, seed, repeat_penalty);
       lfm_stats r = generate(e->eng, p, n, eos, warmup, [&](int t) { if (on_token) on_token(t, user); });
       r.vision_ms = vision_ms;
       if (stats) *stats = r;

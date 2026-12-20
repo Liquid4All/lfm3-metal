@@ -167,6 +167,8 @@ struct Vision {
   int NR = 0;
   id<MTLBuffer> vpat, vh, vx, vu, vy, vo, vff, vlo, vhi, vpos, vfi, p1, feats;
   id<MTLComputeCommandEncoder> enc;
+  id<MTLCommandBuffer> cb;                // the one being encoded
+  std::vector<id<MTLCommandBuffer>> done;  // committed, in queue order
 
   id<MTLBuffer> buffer(size_t bytes) {
     id<MTLBuffer> b = [dev newBufferWithLength:std::max<size_t>(bytes, 16) options:MTLResourceStorageModeShared];
@@ -201,7 +203,7 @@ struct Vision {
     if (fd < 0) fail("cannot open " + path);
     struct Closer { int fd; ~Closer() { close(fd); } } closer{fd};  // an engine opens and closes towers (lfm.h)
     struct stat st;
-    fstat(fd, &st);
+    if (fstat(fd, &st) != 0) fail("cannot read " + path);
     char head[16];
     if (pread(fd, head, 16, 0) != 16 || memcmp(head, "D1M5", 4)) fail(path + ": not a vision model file (lfm.py)");
     uint64_t jn;
@@ -239,13 +241,16 @@ struct Vision {
     auto I = [&](const char* key) { return std::stoi(cfg.at(key)); };
     auto F = [&](const char* key) { return std::stof(cfg.at(key)); };
     H = I("hidden"), VH = I("v_hidden"), VL = I("v_layers"), VI = I("v_intermediate"), VHq = I("v_heads"), VHkv = I("v_kv_heads");
+    if (VHq < 1 || VL < 1 || int(cfg.at("v_types").size()) != VL) fail("unsupported vision tower shape");
     VD = VH / VHq, vtheta = F("v_theta"), veps = F("v_eps"), vtypes = cfg.at("v_types"), image_token = I("image_token");
     if (VH != 1024 || VD != 64 || VHq != 2 * VHkv) fail("unsupported vision tower shape");
   }
 
   void alloc(int N, int nfeat) {
     const int NR_ = int(up(std::max(N, 1), 512));
-    if (NR_ > NR) {  // NR grows only once every buffer exists: a throw here leaves the old, consistent set
+    if (NR_ > NR) {  // the old set goes first (no two sets at once), and NR grows only once every buffer exists
+      vpat = vh = vx = vu = vy = vo = vff = vlo = vhi = vpos = vfi = p1 = nil;
+      NR = 0;
       vpat = buffer(size_t(NR_) * 1536 * 2), vh = buffer(size_t(NR_) * VH * 4), vx = buffer(size_t(NR_) * VH * 2);
       vu = buffer(size_t(NR_) * 3 * VH * 2), vy = buffer(size_t(NR_) * VH * 2), vo = buffer(size_t(NR_) * VH * 2);
       vff = buffer(size_t(NR_) * VI * 2), vlo = buffer(NR_ * 4), vhi = buffer(NR_ * 4), vpos = buffer(NR_ * 8), vfi = buffer(NR_ * 16);
@@ -315,10 +320,11 @@ struct Vision {
       if (!b) fail("out of memory");
       return b;
     };
-    id<MTLCommandBuffer> cb = [q commandBuffer];
+    done.clear();
+    cb = [q commandBuffer];
     enc = cb ? [cb computeCommandEncoder] : nil;
     if (!enc) fail("vision: no command buffer");
-    std::vector<id<MTLBuffer>> keep;  // (alive until the command buffer completes)
+    std::vector<id<MTLBuffer>> keep;  // (alive until the command buffers complete)
     try {  // an encoder released before endEncoding aborts the process: end it on the way out
     struct Rsz { uint32_t W_in, H_in, W_out, H_out, nt, shift, axis; };
     size_t off = 0;
@@ -355,10 +361,28 @@ struct Vision {
       throw;
     }
     [enc endEncoding];
+    enc = nil;
     [cb commit];
-    [cb waitUntilCompleted];
-    if (cb.error) fail(std::string("vision: GPU error: ") + cb.error.localizedDescription.UTF8String);
-    return (cb.GPUEndTime - cb.GPUStartTime) * 1e3;
+    done.push_back(cb);
+    [cb waitUntilCompleted];  // (the queue runs them in order: the last done, all are)
+    double ms = 0;
+    for (id<MTLCommandBuffer> c : done) {
+      if (c.error) fail(std::string("vision: GPU error: ") + c.error.localizedDescription.UTF8String);
+      ms += (c.GPUEndTime - c.GPUStartTime) * 1e3;
+    }
+    return ms;
+  }
+
+  // The tower's work so far as its own command buffer, and a new one for the rest: iOS discards a command buffer that
+  // runs for seconds, which one for a big picture's whole tower does (MMSpec's 3184 x 2070 picture on an iPhone).
+  void split() {
+    [enc endEncoding];
+    enc = nil;
+    [cb commit];
+    done.push_back(cb);
+    cb = [q commandBuffer];
+    enc = cb ? [cb computeCommandEncoder] : nil;
+    if (!enc) fail("vision: no command buffer");
   }
 
   // the vision tower and the projector over N patches
@@ -396,6 +420,7 @@ struct Vision {
       const bool last = l + 1 == VL;  // the last: the projector's layernorm (flag 2)
       proj_res(vff, VI, at(P + "w2"), N, VH, VI, at(last ? "p.ln_w" : "v" + std::to_string(l + 1) + ".op_norm"), last ? at("p.ln_b") : 0,
                last ? 2 : 0);
+      split();
     }
     // projector: 2 x 2 merge blocks of the layernormed patches (4 consecutive rows = one 4096 row)
     gemm(vx, 0, 4096, at("p.l1_w"), p1, 0, 4096, N / 4, 4096, 4096, E_GELU, at("p.l1_b"));
