@@ -36,12 +36,10 @@
 #include <string>
 #include <vector>
 
+#include "lfm.h"
 #include "vision.h"
 
-[[noreturn]] static void die(const std::string& msg) {
-  fprintf(stderr, "lfm: %s\n", msg.c_str());
-  exit(1);
-}
+[[noreturn]] static void die(const std::string& msg) { throw std::runtime_error(msg); }  // main prints it; lfm.h returns it
 
 static double now() {
   static mach_timebase_info_data_t tb = [] { mach_timebase_info_data_t t; mach_timebase_info(&t); return t; }();
@@ -94,6 +92,12 @@ static Model load(id<MTLDevice> dev, const char* path) {
   close(fd);
   if (p == MAP_FAILED) die("mmap failed");
   Model m;
+  m.buf = [dev newBufferWithBytesNoCopy:p length:size options:MTLResourceStorageModeShared
+                            deallocator:^(void* ptr, NSUInteger len) { munmap(ptr, len); }];  // from here a throw unmaps
+  if (!m.buf) {
+    munmap(p, size);
+    die("cannot wrap the model file in a Metal buffer");
+  }
   std::istringstream hdr(std::string((const char*)p, strnlen((const char*)p, 1 << 20)));
   std::string line;
   std::getline(hdr, line);
@@ -113,13 +117,33 @@ static Model load(id<MTLDevice> dev, const char* path) {
       m.cfg[k] = v;
     }
   }
-  m.buf = [dev newBufferWithBytesNoCopy:p length:size options:MTLResourceStorageModeShared deallocator:nil];
-  if (!m.buf) die("cannot wrap the model file in a Metal buffer");
   m.H = m.i("hidden"), m.L = m.i("layers"), m.Hq = m.i("heads"), m.Hkv = m.i("kv_heads"), m.D = m.i("head_dim");
   m.I = m.i("intermediate"), m.V = m.i("vocab"), m.window = m.i("window"), m.eps = std::stof(m.cfg["eps"]);
   m.types = m.cfg["layer_types"];
   m.group = m.cfg.count("group") ? m.i("group") : 0;
   return m;
+}
+
+static id<MTLLibrary> kernels(id<MTLDevice> dev) {
+#if TARGET_OS_IPHONE
+  id<MTLLibrary> lib = [dev newDefaultLibrary];  // the app compiles lfm.metal at build time
+  if (!lib) die("no Metal library in the app");
+  return lib;
+#else
+  char exe[4096];
+  uint32_t n = sizeof(exe);
+  _NSGetExecutablePath(exe, &n);
+  std::string dir(exe);
+  dir = dir.substr(0, dir.find_last_of('/'));
+  NSError* err = nil;
+  NSString* src = [NSString stringWithContentsOfFile:@((dir + "/lfm.metal").c_str()) encoding:NSUTF8StringEncoding error:&err];
+  if (!src) die("lfm.metal not found next to the executable");
+  MTLCompileOptions* opts = [MTLCompileOptions new];
+  opts.languageVersion = MTLLanguageVersion4_0;
+  id<MTLLibrary> lib = [dev newLibraryWithSource:src options:opts error:&err];
+  if (!lib) die(std::string("kernel compilation failed: ") + err.localizedDescription.UTF8String);
+  return lib;
+#endif
 }
 
 // ------------------------------------------------------------------ engine
@@ -152,7 +176,11 @@ struct Engine {
   std::deque<Range> pfq;
   std::vector<PlanRange> decode_pf_plan, verify_pf_plan;
   bool pf_on = false;
+#if TARGET_OS_IPHONE
+  size_t pf_budget[5] = {};  // iPhone 17 Pro and 18 Pro: DFlash2 is about 4% faster with no prefetch
+#else
   size_t pf_budget[5] = {1u << 20, 6u << 20, 2u << 20, 0, 0};  // bytes: norm, attention, merge, rope, conv (measured)
+#endif
   static PlanRange make_pf_range(const Model& mm, const std::string& w) {
     return {w, mm.toff.at(w), size_t((kdim_n(mm, w) + 31) / 32) * (kdim(mm, w) / 64) * 1152};
   }
@@ -272,23 +300,12 @@ struct Engine {
     q = [dev newCommandQueue];
     if (![dev supportsFamily:MTLGPUFamilyApple10])  // (the M5 family's GPU: the tensor units the matrix kernels use)
       fprintf(stderr, "lfm: written for the M5 family's GPU; %s is older and untested\n", dev.name.UTF8String);
-    char exe[4096];
-    uint32_t n = sizeof(exe);
-    _NSGetExecutablePath(exe, &n);
-    std::string dir(exe);
-    dir = dir.substr(0, dir.find_last_of('/'));
-    NSError* err = nil;
-    NSString* src = [NSString stringWithContentsOfFile:@((dir + "/lfm.metal").c_str()) encoding:NSUTF8StringEncoding error:&err];
-    if (!src) die("lfm.metal not found next to the executable");
     m = load(dev, path);
     if (m.group != 32 || m.cfg["format"] != "int4" || m.q4("embed") || !m.q4("L0.w13") || m.off.count("L0.w13.biases") || !m.q4("head") ||
         !m.off.count("head.err"))
       die("this engine runs the QAD Q4_0 target (symmetric int4, groups of 32, fp16 embedding, the int4 head screen)");
     if (m.D != 128 || m.Hq != 4 * m.Hkv || m.H != 2048 || m.V < 1 || m.V > 131072) die("unsupported model shape");
-    MTLCompileOptions* opts = [MTLCompileOptions new];
-    opts.languageVersion = MTLLanguageVersion4_0;
-    id<MTLLibrary> lib = [dev newLibraryWithSource:src options:opts error:&err];
-    if (!lib) die(std::string("kernel compilation failed: ") + err.localizedDescription.UTF8String);
+    id<MTLLibrary> lib = kernels(dev);
     const std::string qv = "_" + std::to_string(qv_r) + "_" + std::to_string(qv_s), qk = "_" + std::to_string(qk_r) + "_" + std::to_string(qk_s);
     for (const char* epi : {"", "_swiglu", "_f32"})
       pipeline(lib, std::string("qgemv") + epi, std::string("qgemv") + epi + qv);
@@ -981,12 +998,152 @@ static void run_once(Engine& eng, F&& encode) {
   check(cb);
 }
 
-static void report(int P, double prefill_s, int done, double decode_s) {  // the timing lines chat.py reads
-  fprintf(stderr, "prefill: %d tokens in %.1f ms (%.0f tok/s)\n", P, prefill_s * 1e3, P / prefill_s);
-  if (done > 1) fprintf(stderr, "decode:  %d tokens in %.1f ms (%.1f tok/s)\n", done - 1, decode_s * 1e3, (done - 1) / decode_s);
+static void set_decoding(Engine& eng, int nodes, float temp, int top_k, unsigned seed, float rep_pen) {
+  if (nodes < 1 || nodes > VMAX - 1) die("--nodes N: 1 .. " + std::to_string(VMAX - 1));
+  if (eng.spec && nodes + 1 > eng.vr) die("--nodes N: at most the " + std::to_string(eng.vr - 1) + " the engine was built for");
+  if ((temp > 0 || rep_pen != 1) && nodes > 15) die("sampling: a tree of at most 15 nodes (--nodes)");
+  if (temp < 0 || top_k < 1 || top_k > Engine::SK || rep_pen <= 0) die("--temp T >= 0, --top-k 1 .. 64, --repeat-penalty P > 0");
+  eng.nodes = nodes;
+  eng.set_sampling(temp, top_k, seed, rep_pen);
 }
 
-int main(int argc, char** argv) {
+// The prefill, then decoding to eos or n tokens; emit gets each token, the prefill's first. An engine runs one
+// prompt after another: the conv states start empty, and everything else is rewritten from position 0.
+template <typename Emit>
+static lfm_stats generate(Engine& eng, const std::vector<int>& prompt, int n, int eos, bool warmup, Emit&& emit) {
+  lfm_stats r = {};
+  const int P = r.prompt_tokens = int(prompt.size());
+  memcpy(eng.tokens.contents, prompt.data(), P * 4);
+  int* tok = (int*)eng.tokens.contents;
+  memset(eng.cstate.contents, 0, eng.cstate.length);
+
+  if (warmup) {  // pipelines, page-in of the weights; then back to the empty conv states
+    check(eng.submit(P, 0));
+    memset(eng.cstate.contents, 0, eng.cstate.length);
+  }
+  const double t0 = now();
+  check(eng.submit(P, 0));  // the prefill: its token is tokens[P]
+  const double t1 = now();
+  r.prefill_ms = (t1 - t0) * 1e3;
+  emit(tok[P]);
+
+  if (eng.spec) {  // speculative decoding, two cycles queued on the GPU (spec_accept decides acceptance)
+    eng.reset_block(tok[P]);
+    run_once(eng, [&](auto e) { eng.draft(e, P, 0, P, warmup ? Engine::CONTEXT | Engine::BLOCK : Engine::CONTEXT); });
+    int* sw = (int*)eng.st.contents;
+    memset(sw, 0, eng.st.length);
+    eng.write_sampling();
+    eng.head_mode_reset(eng.vrows());
+    sw[ST_ANCHOR] = sw[ST_PREV] = P, sw[ST_DONE] = 1, sw[ST_STOP] = tok[P] == eos || n <= 1, sw[ST_LIMIT] = n, sw[ST_EOS] = eos;
+    std::deque<id<MTLCommandBuffer>> queued;
+    int printed = 1, c_known = P;
+    double gpu = 0;
+    bool stop = sw[ST_STOP];
+    const double t2 = now();
+    while (!stop) {
+      while (queued.size() < 2u) queued.push_back(eng.cycle(c_known + eng.vrows() * int(queued.size())));  // an anchor moves at most vrows()
+      id<MTLCommandBuffer> cb = queued.front();
+      queued.pop_front();
+#if TARGET_OS_IPHONE
+      [cb waitUntilCompleted];  // a spinning core takes power from the phone's GPU: up to 3% slower and 4 C hotter
+#else
+      while (cb.status < MTLCommandBufferStatusCompleted) {}  // spin: a blocking wait wakes up late
+#endif
+      check(cb);
+      gpu += cb.GPUEndTime - cb.GPUStartTime;
+      for (; printed < sw[ST_DONE]; ++printed) emit(tok[P + printed]);
+      stop = sw[ST_STOP], c_known = sw[ST_ANCHOR];
+    }
+    const double t3 = now();
+    for (id<MTLCommandBuffer> cb : queued) check(cb);  // cycles queued after the stop leave the state alone
+    r.tokens = sw[ST_DONE], r.decode_ms = (t3 - t2) * 1e3;
+    r.cycles = sw[ST_CYCLES], r.accepted = sw[ST_ACCEPTED], r.gpu_ms = gpu * 1e3;
+    return r;
+  }
+
+  // Decode: two steps queued ahead; step s turns token P + s into P + s + 1.
+  int done = 1;
+  std::vector<id<MTLCommandBuffer>> inflight;
+  const double t2 = now();
+  if (tok[P] != eos)
+    for (int s = 0; s < n - 1 || !inflight.empty();) {
+      while (s < n - 1 && inflight.size() < 2u) inflight.push_back(eng.submit(1, P + s++));
+      check(inflight.front());
+      inflight.erase(inflight.begin());
+      const int t = tok[P + done];
+      ++done;
+      emit(t);
+      if (t == eos) break;
+    }
+  const double t3 = now();
+  for (auto& cb : inflight) check(cb);
+  r.tokens = done, r.decode_ms = (t3 - t2) * 1e3;
+  return r;
+}
+
+static void report(const lfm_stats& r, bool spec) {  // the timing lines chat.py reads
+  const int P = r.prompt_tokens, done = r.tokens;
+  fprintf(stderr, "prefill: %d tokens in %.1f ms (%.0f tok/s)\n", P, r.prefill_ms, P / r.prefill_ms * 1e3);
+  if (done > 1) fprintf(stderr, "decode:  %d tokens in %.1f ms (%.1f tok/s)\n", done - 1, r.decode_ms, (done - 1) / r.decode_ms * 1e3);
+  if (!spec) return;
+  const int cycles = std::max(r.cycles, 1);
+  fprintf(stderr, "speculative: %d cycles, %.2f tokens per verify; per cycle %.3f ms wall, %.3f ms GPU\n", r.cycles,
+          r.accepted / double(cycles), r.decode_ms / cycles, r.gpu_ms / cycles);
+}
+
+// ------------------------------------------------------------------ lfm.h
+struct lfm_engine {
+  Engine eng;
+  int ctx, max_prompt;
+};
+
+static void fail(const std::exception& x, char* err, size_t err_len) {
+  if (err && err_len) snprintf(err, err_len, "%s", x.what());
+}
+
+// The pools sit outside the try: a pool left by an exception is not drained.
+lfm_engine* lfm_open(const char* model, const char* draft, int ctx, int max_prompt, int nodes, char* err, size_t err_len) {
+  @autoreleasepool {
+    try {
+      if (nodes < 1 || nodes > VMAX - 1) die("nodes: 1 .. " + std::to_string(VMAX - 1));
+      return new lfm_engine{{model, ctx, std::max(max_prompt, 64), draft, nodes}, ctx, max_prompt};
+    } catch (const std::exception& x) {
+      fail(x, err, err_len);
+      return nullptr;
+    }
+  }
+}
+
+int lfm_generate(lfm_engine* e, const int* prompt, int n_prompt, int n, int eos, int nodes, float temp, int top_k,
+                 unsigned seed, float repeat_penalty, int warmup, void (*on_token)(int token, void* user), void* user,
+                 lfm_stats* stats, char* err, size_t err_len) {
+  @autoreleasepool {
+    try {
+      id<MTLCommandBuffer> barrier = [e->eng.q commandBuffer];  // a run that threw can leave GPU work queued on st & co
+      [barrier commit];
+      [barrier waitUntilCompleted];
+      if (n_prompt < 1 || n_prompt > e->max_prompt || n < 1 || n > e->ctx - 64 - n_prompt)
+        die("a prompt of 1 .. max_prompt tokens, and prompt + n + 64 <= ctx");
+      if (std::any_of(prompt, prompt + n_prompt, [&](int t) { return t < 0 || t >= e->eng.m.V; }))
+        die("a prompt token outside the vocabulary of " + std::to_string(e->eng.m.V));
+      e->eng.tree = e->eng.spec;
+      set_decoding(e->eng, nodes, temp, top_k, seed, repeat_penalty);
+      const lfm_stats r = generate(e->eng, std::vector<int>(prompt, prompt + n_prompt), n, eos, warmup,
+                                   [&](int t) { if (on_token) on_token(t, user); });
+      if (stats) *stats = r;
+      return 0;
+    } catch (const std::exception& x) {
+      fail(x, err, err_len);
+      return -1;
+    }
+  }
+}
+
+void lfm_close(lfm_engine* e) { delete e; }
+
+// ------------------------------------------------------------------ the CLI
+#ifndef LFM_LIB
+int main(int argc, char** argv) try {
   @autoreleasepool {
     if (argc < 3) die("usage: lfm MODEL.bin --tokens 1,2,3 [-n N] [--eos ID] [--ctx N] [--warmup] [--draft D --tree [--nodes N]] "
                       "[--vision V --image FILE,W,H,HB,WB] [--temp T --top-k K --seed S --repeat-penalty R]");
@@ -1022,12 +1179,10 @@ int main(int argc, char** argv) {
     const int P = int(prompt.size());
     ctx = std::max(ctx, P + n + 64);
     if (nodes < 1 || nodes > VMAX - 1) die("--nodes N: 1 .. " + std::to_string(VMAX - 1));
-    if ((temp > 0 || rep_pen != 1) && nodes > 15) die("sampling: a tree of at most 15 nodes (--nodes)");
-    if (temp < 0 || top_k < 1 || top_k > Engine::SK || rep_pen <= 0) die("--temp T >= 0, --top-k 1 .. 64, --repeat-penalty P > 0");
     Engine eng(argv[1], ctx, std::max(P, 64), draft, nodes);
     if (use_tree != eng.spec) die("a drafter runs with --tree, and --tree needs --draft");
     eng.tree = use_tree;
-    eng.set_sampling(temp, top_k, seed, rep_pen);
+    set_decoding(eng, nodes, temp, top_k, seed, rep_pen);
     // Pictures (vision.h): the vision tower on the engine's queue; the pictures in prompt order, each taking the
     // next (hb / 32) (wb / 32) <|image|> rows of the prompt, whose embeddings are its features
     std::unique_ptr<vis::Vision> vision;
@@ -1065,67 +1220,11 @@ int main(int argc, char** argv) {
         fprintf(stderr, "vision: %zu pictures, %d features in %.1f ms\n", pics.size(), eng.n_emb, vision_ms);
       } catch (const std::exception& e) { die(e.what()); }
     }
-    memcpy(eng.tokens.contents, prompt.data(), P * 4);
-    int* tok = (int*)eng.tokens.contents;
-
-    if (warmup) {  // pipelines, page-in of the weights; then back to the empty conv states
-      check(eng.submit(P, 0));
-      memset(eng.cstate.contents, 0, eng.cstate.length);
-    }
-    const double t0 = now();
-    check(eng.submit(P, 0));  // the prefill: its token is tokens[P]
-    const double t1 = now();
-    printf("%d\n", tok[P]), fflush(stdout);
-
-    if (eng.spec) {  // speculative decoding, two cycles queued on the GPU (spec_accept decides acceptance)
-      eng.reset_block(tok[P]);
-      run_once(eng, [&](auto e) { eng.draft(e, P, 0, P, warmup ? Engine::CONTEXT | Engine::BLOCK : Engine::CONTEXT); });
-      int* sw = (int*)eng.st.contents;
-      memset(sw, 0, eng.st.length);
-      eng.write_sampling();
-      eng.head_mode_reset(eng.vrows());
-      sw[ST_ANCHOR] = sw[ST_PREV] = P, sw[ST_DONE] = 1, sw[ST_STOP] = tok[P] == eos || n <= 1, sw[ST_LIMIT] = n, sw[ST_EOS] = eos;
-      std::deque<id<MTLCommandBuffer>> queued;
-      int printed = 1, c_known = P;
-      double gpu = 0;
-      bool stop = sw[ST_STOP];
-      const double t2 = now();
-      while (!stop) {
-        while (queued.size() < 2u) queued.push_back(eng.cycle(c_known + eng.vrows() * int(queued.size())));  // an anchor moves at most vrows()
-        id<MTLCommandBuffer> cb = queued.front();
-        queued.pop_front();
-        while (cb.status < MTLCommandBufferStatusCompleted) {}  // spin: a blocking wait wakes up late
-        check(cb);
-        gpu += cb.GPUEndTime - cb.GPUStartTime;
-        for (; printed < sw[ST_DONE]; ++printed) printf("%d\n", tok[P + printed]), fflush(stdout);
-        stop = sw[ST_STOP], c_known = sw[ST_ANCHOR];
-      }
-      const double t3 = now();
-      for (id<MTLCommandBuffer> cb : queued) check(cb);  // cycles queued after the stop leave the state alone
-      const int cycles = std::max(sw[ST_CYCLES], 1);
-      report(P, t1 - t0, sw[ST_DONE], t3 - t2);
-      fprintf(stderr, "speculative: %d cycles, %.2f tokens per verify; per cycle %.3f ms wall, %.3f ms GPU\n", sw[ST_CYCLES],
-              sw[ST_ACCEPTED] / double(cycles), (t3 - t2) * 1e3 / cycles, gpu * 1e3 / cycles);
-      return 0;
-    }
-
-    // Decode: two steps queued ahead; step s turns token P + s into P + s + 1.
-    int done = 1;
-    std::vector<id<MTLCommandBuffer>> inflight;
-    const double t2 = now();
-    if (tok[P] != eos)
-      for (int s = 0; s < n - 1 || !inflight.empty();) {
-        while (s < n - 1 && inflight.size() < 2u) inflight.push_back(eng.submit(1, P + s++));
-        check(inflight.front());
-        inflight.erase(inflight.begin());
-        const int t = tok[P + done];
-        ++done;
-        printf("%d\n", t), fflush(stdout);
-        if (t == eos) break;
-      }
-    const double t3 = now();
-    for (auto& cb : inflight) check(cb);
-    report(P, t1 - t0, done, t3 - t2);
+    report(generate(eng, prompt, n, eos, warmup, [](int t) { printf("%d\n", t), fflush(stdout); }), eng.spec);
     return 0;
   }
+} catch (const std::exception& x) {
+  fprintf(stderr, "lfm: %s\n", x.what());
+  return 1;
 }
+#endif
