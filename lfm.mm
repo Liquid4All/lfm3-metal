@@ -1091,10 +1091,36 @@ static void report(const lfm_stats& r, bool spec) {  // the timing lines chat.py
           r.accepted / double(cycles), r.decode_ms / cycles, r.gpu_ms / cycles);
 }
 
+// ------------------------------------------------------------------ pictures (vision.h)
+static std::unique_ptr<vis::Vision> open_vision(Engine& eng, const std::string& path, const std::string& metal_dir) {
+  auto v = std::make_unique<vis::Vision>(eng.dev, eng.q, path, metal_dir);
+  if (v->H != eng.m.H) die("--vision: the tower's features (" + std::to_string(v->H) + ") are not the model's width");
+  return v;
+}
+
+// The pictures' features in place of the prompt's <|image|> rows: the pictures in prompt order, each taking the next
+// (hb / 32) (wb / 32) rows. Returns the tower's GPU ms.
+static double set_pictures(Engine& eng, vis::Vision& vision, const std::vector<int>& prompt, const std::vector<vis::Pic>& pics) {
+  std::vector<int32_t> rows;
+  for (int i = 0; i < int(prompt.size()); ++i)
+    if (prompt[i] == vision.image_token) rows.push_back(i);
+  size_t need = 0;
+  std::vector<const vis::Pic*> todo;
+  for (auto& pc : pics) need += pc.rows(), todo.push_back(&pc);
+  if (rows.empty() || rows.size() != need)
+    die(std::to_string(rows.size()) + " <|image|> rows in the prompt for " + std::to_string(pics.size()) + " pictures of " +
+        std::to_string(need) + " features");
+  const double ms = vision.run(todo);
+  eng.emb_rows = [eng.dev newBufferWithBytes:rows.data() length:rows.size() * 4 options:MTLResourceStorageModeShared];
+  eng.emb_feat = vision.feats, eng.n_emb = int(rows.size());
+  return ms;
+}
+
 // ------------------------------------------------------------------ lfm.h
 struct lfm_engine {
   Engine eng;
   int ctx, max_prompt;
+  std::unique_ptr<vis::Vision> vision;
 };
 
 static void fail(const std::exception& x, char* err, size_t err_len) {
@@ -1114,9 +1140,21 @@ lfm_engine* lfm_open(const char* model, const char* draft, int ctx, int max_prom
   }
 }
 
-int lfm_generate(lfm_engine* e, const int* prompt, int n_prompt, int n, int eos, int nodes, float temp, int top_k,
-                 unsigned seed, float repeat_penalty, int warmup, void (*on_token)(int token, void* user), void* user,
-                 lfm_stats* stats, char* err, size_t err_len) {
+int lfm_open_vision(lfm_engine* e, const char* vision, const char* metal_dir, char* err, size_t err_len) {
+  @autoreleasepool {
+    try {
+      e->vision = open_vision(e->eng, vision, metal_dir);
+      return 0;
+    } catch (const std::exception& x) {
+      fail(x, err, err_len);
+      return -1;
+    }
+  }
+}
+
+int lfm_generate(lfm_engine* e, const int* prompt, int n_prompt, const lfm_picture* pictures, int n_pictures, int n,
+                 int eos, int nodes, float temp, int top_k, unsigned seed, float repeat_penalty, int warmup,
+                 void (*on_token)(int token, void* user), void* user, lfm_stats* stats, char* err, size_t err_len) {
   @autoreleasepool {
     try {
       id<MTLCommandBuffer> barrier = [e->eng.q commandBuffer];  // a run that threw can leave GPU work queued on st & co
@@ -1126,10 +1164,28 @@ int lfm_generate(lfm_engine* e, const int* prompt, int n_prompt, int n, int eos,
         die("a prompt of 1 .. max_prompt tokens, and prompt + n + 64 <= ctx");
       if (std::any_of(prompt, prompt + n_prompt, [&](int t) { return t < 0 || t >= e->eng.m.V; }))
         die("a prompt token outside the vocabulary of " + std::to_string(e->eng.m.V));
+      const std::vector<int> p(prompt, prompt + n_prompt);
+      double vision_ms = 0;
+      e->eng.n_emb = 0;
+      const bool image_rows = e->vision && std::count(p.begin(), p.end(), e->vision->image_token) > 0;
+      if (n_pictures > 0 || image_rows) {  // set_pictures checks that the pictures fill the <|image|> rows
+        if (!e->vision) die("pictures need lfm_open_vision");
+        if (n_pictures < 0 || (n_pictures > 0 && !pictures)) die("pictures: n_pictures of them");
+        std::vector<vis::Pic> pics(n_pictures);
+        for (int i = 0; i < n_pictures; ++i) {
+          const lfm_picture& s = pictures[i];
+          if (!s.rgb || s.w < 1 || s.h < 1 || s.w > 65536 || s.h > 65536) die("a picture: pixels and a size up to 65536");
+          if (s.hb < 32 || s.wb < 32 || s.hb % 32 || s.wb % 32 || size_t(s.hb) * s.wb > (size_t(1) << 26))
+            die("a picture: the grid must be multiples of 32 pixels");  // vis::read_pic's limits
+          pics[i].W = s.w, pics[i].H = s.h, pics[i].hb = s.hb, pics[i].wb = s.wb;
+          pics[i].px.assign(s.rgb, s.rgb + size_t(s.w) * s.h * 3);
+        }
+        vision_ms = set_pictures(e->eng, *e->vision, p, pics);
+      }
       e->eng.tree = e->eng.spec;
       set_decoding(e->eng, nodes, temp, top_k, seed, repeat_penalty);
-      const lfm_stats r = generate(e->eng, std::vector<int>(prompt, prompt + n_prompt), n, eos, warmup,
-                                   [&](int t) { if (on_token) on_token(t, user); });
+      lfm_stats r = generate(e->eng, p, n, eos, warmup, [&](int t) { if (on_token) on_token(t, user); });
+      r.vision_ms = vision_ms;
       if (stats) *stats = r;
       return 0;
     } catch (const std::exception& x) {
@@ -1194,8 +1250,7 @@ int main(int argc, char** argv) try {
       std::string dir(exe);
       dir = dir.substr(0, dir.find_last_of('/'));
       try {
-        vision = std::make_unique<vis::Vision>(eng.dev, eng.q, vision_path, dir);
-        if (vision->H != eng.m.H) die("--vision: the tower's features (" + std::to_string(vision->H) + ") are not the model's width");
+        vision = open_vision(eng, vision_path, dir);
         std::vector<vis::Pic> pics;
         for (std::string s : image_args) {  // FILE,W,H,HB,WB
           std::replace(s.begin(), s.end(), ',', ' ');
@@ -1205,18 +1260,7 @@ int main(int argc, char** argv) try {
           if (!(ss >> file >> W >> H >> hb >> wb)) vis::fail("a picture is FILE,W,H,HB,WB");
           pics.push_back(vis::read_pic(file, W, H, hb, wb));
         }
-        std::vector<int32_t> rows;
-        for (int i = 0; i < P; ++i)
-          if (prompt[i] == vision->image_token) rows.push_back(i);
-        size_t need = 0;
-        std::vector<const vis::Pic*> todo;
-        for (auto& pc : pics) need += pc.rows(), todo.push_back(&pc);
-        if (rows.size() != need)
-          die(std::to_string(rows.size()) + " <|image|> rows in the prompt for " + std::to_string(pics.size()) + " pictures of " +
-              std::to_string(need) + " features");
-        const double vision_ms = vision->run(todo);
-        eng.emb_rows = [eng.dev newBufferWithBytes:rows.data() length:rows.size() * 4 options:MTLResourceStorageModeShared];
-        eng.emb_feat = vision->feats, eng.n_emb = int(rows.size());
+        const double vision_ms = set_pictures(eng, *vision, prompt, pics);
         fprintf(stderr, "vision: %zu pictures, %d features in %.1f ms\n", pics.size(), eng.n_emb, vision_ms);
       } catch (const std::exception& e) { die(e.what()); }
     }

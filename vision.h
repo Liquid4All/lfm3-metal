@@ -195,6 +195,7 @@ struct Vision {
   void load(const std::string& path) {
     int fd = open(path.c_str(), O_RDONLY);
     if (fd < 0) fail("cannot open " + path);
+    struct Closer { int fd; ~Closer() { close(fd); } } closer{fd};  // an engine opens and closes towers (lfm.h)
     struct stat st;
     fstat(fd, &st);
     char head[16];
@@ -210,8 +211,12 @@ struct Vision {
     const size_t data = up(16 + jn, 16384), len = up(st.st_size - data, 16384);
     void* p = mmap(nullptr, len, PROT_READ, MAP_PRIVATE, fd, data);
     if (p == MAP_FAILED) fail("mmap failed");
-    buf = [dev newBufferWithBytesNoCopy:p length:len options:MTLResourceStorageModeShared deallocator:nil];
-    if (!buf) fail("cannot wrap the vision weights in a Metal buffer");
+    buf = [dev newBufferWithBytesNoCopy:p length:len options:MTLResourceStorageModeShared
+                            deallocator:^(void* ptr, NSUInteger n) { munmap(ptr, n); }];
+    if (!buf) {
+      munmap(p, len);
+      fail("cannot wrap the vision weights in a Metal buffer");
+    }
     auto I = [&](const char* key) { return std::stoi(cfg.at(key)); };
     auto F = [&](const char* key) { return std::stof(cfg.at(key)); };
     H = I("hidden"), VH = I("v_hidden"), VL = I("v_layers"), VI = I("v_intermediate"), VHq = I("v_heads"), VHkv = I("v_kv_heads");
