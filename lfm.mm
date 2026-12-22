@@ -19,6 +19,7 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #include <memory>
+#include <iostream>
 #include <mach-o/dyld.h>
 #include <mach/mach_time.h>
 #include <fcntl.h>
@@ -343,11 +344,8 @@ struct Engine {
       pipeline(lib, name, name);
     Lmax = ctx + 64;  // keys are read in blocks of up to 32 past the last position
     QKVG = m.Hq * m.D + 2 * m.Hkv * m.D + m.Hq;
-    const size_t R = (std::max(mmax, VMAX) + 63) / 64 * 64;  // rows of activation buffers (multiple of 64 for TM=64 tiles)
-    h = alloc(R * m.H * 4), x = alloc((R + 16) * m.H * 2), bcx = alloc(R * 3 * m.H * 2), y = alloc(R * m.H * 2), o = alloc(R * m.H * 2);
-    qkvg = alloc(R * QKVG * 2), Q = alloc(R * m.Hq * m.D * 2), att = alloc(R * m.Hq * m.D * 2), ff = alloc(R * m.I * 2);
     logits = alloc(size_t(vr) * m.V * 4), part = alloc(size_t(vr) * (m.V / HC + 1) * 8), tokens = alloc(size_t(ctx + 16) * 4);
-    xnb = alloc(R * 4), lo = alloc(size_t(vr) * (m.V / 32 + 1) * 16), hb = alloc(VMAX * 8);
+    lo = alloc(size_t(vr) * (m.V / 32 + 1) * 16), hb = alloc(VMAX * 8);
     for (int l = 0; l < m.L; ++l) {
       const bool attn = m.types[l] != 'c';
       kc.push_back(attn ? size_t(nattn) * m.Hkv * Lmax * m.D * 2 : 0);
@@ -385,7 +383,7 @@ struct Engine {
       for (std::string t; std::getline(ss, t, ',');) taps.push_back(std::stoi(t));
       if (block < 2 || block > 16 || taps.size() != 5 || dm.Hq != 4 * dm.Hkv) die("unsupported drafter shape");
       if (DV < 16 || DV > 131072) die("a draft vocabulary of 16 .. 131072 rows (df2_top)");
-      tap = alloc(R * taps.size() * m.H * 2), dtok = alloc(VMAX * 4);
+      dtok = alloc(VMAX * 4);
       dK = alloc(size_t(dm.L) * dm.Hkv * Lmax * dm.D * 2), dV = alloc(size_t(dm.L) * dm.Hkv * Lmax * dm.D * 2);
       dqn = alloc(size_t(dm.L) * dm.D * 2), dkn = alloc(size_t(dm.L) * dm.D * 2);
       for (int l = 0; l < dm.L; ++l) {  // the layers' q / k norms side by side
@@ -398,10 +396,23 @@ struct Engine {
       dlp = alloc(VMAX * 16 * 16 * 4);
       repack(dm, /*need_wq=*/false, /*need_wt=*/true);
     }
+    reserve_prompt(mmax);
     Op = alloc(std::max(size_t(MAX_SPLIT) * m.Hq * m.D * 4,
                         draft ? size_t(MAX_SPLIT) * std::max(m.Hkv, dm.Hkv) * 4 * VMAX * m.D * 2 : 0));
     ML = alloc(std::max(size_t(MAX_SPLIT) * m.Hq * 8,
                         draft ? size_t(MAX_SPLIT) * std::max(m.Hkv, dm.Hkv) * 4 * VMAX * 8 : 0));
+  }
+
+  // A chat can outgrow its initial prompt. Grow only the per-row buffers between completed turns.
+  size_t capacity = 0;
+  void reserve_prompt(int mmax) {
+    if (size_t(mmax) <= capacity) return;
+    const size_t R = (std::max(mmax, VMAX) + 63) / 64 * 64;  // rows of activation buffers (multiple of 64 for TM=64 tiles)
+    h = alloc(R * m.H * 4), x = alloc((R + 16) * m.H * 2), bcx = alloc(R * 3 * m.H * 2), y = alloc(R * m.H * 2), o = alloc(R * m.H * 2);
+    qkvg = alloc(R * QKVG * 2), Q = alloc(R * m.Hq * m.D * 2), att = alloc(R * m.Hq * m.D * 2), ff = alloc(R * m.I * 2);
+    xnb = alloc(R * 4);
+    if (spec) tap = alloc(R * taps.size() * m.H * 2);
+    capacity = R;
   }
 
   // The N (rows) of an int4 matrix
@@ -1205,7 +1216,13 @@ void lfm_close(lfm_engine* e) { delete e; }
 
 // ------------------------------------------------------------------ the CLI
 #ifndef LFM_LIB
-int main(int argc, char** argv) try {
+struct Chat {
+  std::unique_ptr<Engine> engine;
+  std::unique_ptr<vis::Vision> vision;
+  int ctx = 0;
+};
+
+static void turn(int argc, const char* const* argv, Chat& chat) {
   @autoreleasepool {
     if (argc < 3) die("usage: lfm MODEL.bin --tokens 1,2,3 [-n N] [--eos ID] [--ctx N] [--warmup] [--draft D --tree [--nodes N]] "
                       "[--vision V --image FILE,W,H,HB,WB] [--temp T --top-k K --seed S --repeat-penalty R]");
@@ -1238,16 +1255,29 @@ int main(int argc, char** argv) try {
       else die("unknown argument " + s);
     }
     if (prompt.empty()) die("no prompt");
+    if (n < 1) die("-n must be positive");
     const int P = int(prompt.size());
     ctx = std::max(ctx, P + n + 64);
     if (nodes < 1 || nodes > VMAX - 1) die("--nodes N: 1 .. " + std::to_string(VMAX - 1));
-    Engine eng(argv[1], ctx, std::max(P, 64), draft, nodes);
+    if (!chat.engine) {
+      chat.ctx = ctx;
+      chat.engine = std::make_unique<Engine>(argv[1], ctx, std::max(P, 64), draft, nodes);
+    } else {
+      if (ctx > chat.ctx) die("prompt and generation exceed chat context");
+      warmup = false;
+      if (size_t(P) > chat.engine->capacity)
+        chat.engine->reserve_prompt(std::min(chat.ctx, std::max(P, int(chat.engine->capacity * 2))));
+    }
+    Engine& eng = *chat.engine;
+    if (std::any_of(prompt.begin(), prompt.end(), [&](int t) { return t < 0 || t >= eng.m.V; }))
+      die("prompt token outside vocabulary");
+    eng.n_emb = 0, eng.emb_rows = nil, eng.emb_feat = nil;
     if (use_tree != eng.spec) die("a drafter runs with --tree, and --tree needs --draft");
     eng.tree = use_tree;
     set_decoding(eng, nodes, temp, top_k, seed, rep_pen);
     // Pictures (vision.h): the vision tower on the engine's queue; the pictures in prompt order, each taking the
     // next (hb / 32) (wb / 32) <|image|> rows of the prompt, whose embeddings are its features
-    std::unique_ptr<vis::Vision> vision;
+    auto& vision = chat.vision;
     if (!image_args.empty()) {
       if (!vision_path) die("--image needs --vision");
       char exe[4096];
@@ -1256,7 +1286,7 @@ int main(int argc, char** argv) try {
       std::string dir(exe);
       dir = dir.substr(0, dir.find_last_of('/'));
       try {
-        vision = open_vision(eng, vision_path, dir);
+        if (!vision) vision = open_vision(eng, vision_path, dir);
         std::vector<vis::Pic> pics;
         for (std::string s : image_args) {  // FILE,W,H,HB,WB
           std::replace(s.begin(), s.end(), ',', ' ');
@@ -1271,8 +1301,28 @@ int main(int argc, char** argv) try {
       } catch (const std::exception& e) { die(e.what()); }
     }
     report(generate(eng, prompt, n, eos, warmup, [](int t) { printf("%d\n", t), fflush(stdout); }), eng.spec);
+  }
+}
+
+int main(int argc, char** argv) try {
+  Chat chat;
+  if (argc != 3 || std::string(argv[2]) != "--chat") {
+    turn(argc, argv, chat);
     return 0;
   }
+  // chat.py sends one tab-separated CLI argument list per turn. Model paths and tree size
+  // stay fixed for the worker's lifetime. EOF closes the worker, errors terminate it.
+  for (std::string line; std::getline(std::cin, line);) {
+    std::istringstream input(line);
+    std::vector<std::string> args;
+    for (std::string arg; std::getline(input, arg, '\t');) args.push_back(arg);
+    std::vector<const char*> request{argv[0], argv[1]};
+    for (const auto& arg : args) request.push_back(arg.c_str());
+    turn(int(request.size()), request.data(), chat);
+    puts("done");
+    fflush(stdout);
+  }
+  return 0;
 } catch (const std::exception& x) {
   fprintf(stderr, "lfm: %s\n", x.what());
   return 1;
