@@ -20,6 +20,10 @@ uv run chat.py            # LFM3-1.7B
 uv run chat.py --vision   # LFM3-VL-2B; /image PATH attaches a picture
 ```
 
+Rebuild with `make` after updating. Terminal chat keeps the engine and GPU buffers alive between
+turns, including across `/reset`. Each turn still processes the full prompt. Switching between
+`/plain` and `/tree` or interrupting generation with Ctrl-C starts a fresh engine on the next message.
+
 The first run downloads the Q4_0 GGUF files from Hugging Face (about 1.5 GB for text, 2.4 GB for vision) and
 prepares the engine's files in `models/`, which takes about a minute. `--plain` runs without the drafter,
 `--greedy` with greedy decoding, `--nodes N` sets the size of the draft tree (15 by default); `uv run chat.py --help` lists the rest. The Python packages are listed in

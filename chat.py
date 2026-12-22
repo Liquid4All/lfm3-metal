@@ -10,6 +10,7 @@
 The first run downloads the GGUF files and prepares the engine's files (lfm.py). Commands: /image PATH,
 /reset, /think, /greedy, /plain, /tree, /quit. A reply runs until the model ends it (or Ctrl-C).
 """
+from contextlib import ExitStack
 import os
 import random
 import re
@@ -51,7 +52,45 @@ def stats(err):
     return ", ".join(parts)
 
 
-def main():
+class Worker:
+    """One engine per chat, restarted on a change of drafter or interruption."""
+
+    def __init__(self, model):
+        self.model = model
+        self.process = None
+
+    def close(self):
+        if self.process is not None:
+            p, self.process = self.process, None
+            with p:
+                p.kill()
+
+    def generate(self, args, on_token):
+        if any("\t" in arg or "\n" in arg for arg in args):
+            raise ValueError("chat arguments cannot contain tabs or newlines")
+        try:
+            if self.process is None:
+                self.process = subprocess.Popen(
+                    [lfm.ENGINE, self.model, "--chat"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT, text=True, start_new_session=True)
+            p = self.process
+            p.stdin.write("\t".join(args) + "\n")
+            p.stdin.flush()
+            diagnostics = []
+            for line in p.stdout:
+                if line == "done\n":
+                    return "".join(diagnostics)
+                if line.strip().isdigit():
+                    on_token(int(line))
+                else:
+                    diagnostics.append(line)
+            raise RuntimeError("".join(diagnostics).strip() or "lfm exited before completing the reply")
+        except BaseException:
+            self.close()
+            raise
+
+
+def main(resources):
     args = sys.argv[1:]
     if "--help" in args or "-h" in args:
         return print(__doc__.strip())
@@ -65,8 +104,10 @@ def main():
     tok = lfm.tokenizer(files["dir"])
     template = lfm.vl_template(files["dir"]) if vision else None
     eos, think_end = tok.token_to_id("<|im_end|>"), tok.token_to_id("</think>")
+    worker = Worker(files["target"])
+    resources.callback(worker.close)
+    work = resources.enter_context(tempfile.TemporaryDirectory(prefix="chat_"))
     history, specs, pending = [], [], None  # the turns; the pictures in them; a picture for the next message
-    work = tempfile.mkdtemp(prefix="chat_")
     print(f"{CYAN}{os.path.basename(files['target'])}. /reset /think /greedy /plain /tree /quit{' /image PATH' if vision else ''}{RESET}")
     while True:
         try:
@@ -87,7 +128,9 @@ def main():
             else:
                 greedy = not greedy
         elif user in ("/plain", "/tree"):
-            plain = user == "/plain"
+            if plain != (user == "/plain"):
+                worker.close()
+                plain = user == "/plain"
         elif user.startswith("/image ") and vision:
             try:
                 pending = lfm.picture(os.path.expanduser(user[7:].strip()), os.path.join(work, f"{len(specs)}.rgb"), files["dir"])
@@ -97,6 +140,7 @@ def main():
             print(f"{CYAN}{'plain' if plain else 'tree'}, {'greedy' if greedy else 'sampling'}, thinking {'on' if thinking else 'off'}"
                   f"{', picture attached' if pending else ''}{RESET}")
             continue
+        previous_pictures = len(specs)
         if vision:
             history.append({"role": "user", "content": [{"type": "image"}, {"type": "text", "text": user}] if pending else user})
             specs, pending = specs + ([pending] if pending else []), None
@@ -107,7 +151,7 @@ def main():
         if len(ids) >= ctx:
             print(f"{CYAN}the conversation fills the {ctx}-token context: /reset{RESET}")
             continue
-        cmd = [lfm.ENGINE, files["target"], "--tokens", ",".join(map(str, ids)), "-n", str(ctx - len(ids)), "--ctx", str(ctx),
+        cmd = ["--tokens", ",".join(map(str, ids)), "-n", str(ctx - len(ids)), "--ctx", str(ctx),
                "--eos", str(eos), "--warmup"]
         if specs:
             cmd += ["--vision", files["tower"]] + sum((["--image", sp.replace(" ", ",")] for sp in specs), [])
@@ -115,28 +159,37 @@ def main():
             cmd += ["--draft", files["draft"], "--tree", "--nodes", str(nodes)]
         if not greedy:
             cmd += lfm.SAMPLING + ["--seed", str(seed if seed is not None else random.getrandbits(31))]
-        p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         out, shown = [], ""
         sys.stdout.write(DIM if thinking else "")
+
+        def emit(token):
+            nonlocal shown
+            if token == eos:
+                return
+            out.append(token)
+            text = tok.decode(out)
+            sys.stdout.write((RESET + "\n") if token == think_end else text[len(shown):])
+            sys.stdout.flush()
+            shown = text
+
+        err = ""
         try:
-            for line in p.stdout:
-                if int(line) == eos:
-                    break
-                out.append(int(line))
-                text = tok.decode(out)
-                sys.stdout.write((RESET + "\n") if out[-1] == think_end else text[len(shown):])
-                sys.stdout.flush()
-                shown = text
+            err = worker.generate(cmd, emit)
         except KeyboardInterrupt:
-            p.kill()
-        err = p.communicate()[1]
-        sys.stdout.write(RESET + "\n")
-        if p.returncode not in (0, -9):
-            print(err.strip())
+            pass
+        except (OSError, RuntimeError, ValueError) as exc:
+            print(RESET + str(exc))
+            history.pop()
+            if vision and len(specs) > previous_pictures:
+                pending = specs.pop()
+            continue
+        finally:
+            sys.stdout.write(RESET + "\n")
         reply = tok.decode(out[out.index(think_end) + 1:] if think_end in out else out).strip()
         history.append({"role": "assistant", "content": reply} if vision else ("assistant", reply))
         print(f"{CYAN}{stats(err)}{RESET}")
 
 
 if __name__ == "__main__":
-    main()
+    with ExitStack() as resources:
+        main(resources)
