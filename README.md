@@ -50,3 +50,9 @@ Full benchmark means (Q4_0 target & drafter, thinking on, `--nodes 15`), decode 
 - [LiquidAI/LFM3-1.7B-DFlash2-GGUF](https://huggingface.co/LiquidAI/LFM3-1.7B-DFlash2-GGUF)
 - [LiquidAI/LFM3-VL-2B-GGUF](https://huggingface.co/LiquidAI/LFM3-VL-2B-GGUF)
 - [LiquidAI/LFM3-VL-2B-DFlash2-GGUF](https://huggingface.co/LiquidAI/LFM3-VL-2B-DFlash2-GGUF)
+
+## License
+
+Copyright 2026 Liquid AI, Inc. The code is under the [LFM Open License v1.0](LICENSE), which does not license commercial use by companies with annual revenue of $10 million or more.
+
+The prompts in `ios/bench/specforge/` are not Liquid AI's and keep their own terms: GSM8K (openai/grade-school-math), MT-Bench (lm-sys/FastChat), HumanEval (openai/human-eval), MATH-500 (HuggingFaceH4/MATH-500) and MBPP (google-research-datasets/mbpp), selected as in SpecForge (sgl-project/SpecForge).
